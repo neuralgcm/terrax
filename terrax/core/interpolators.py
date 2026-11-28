@@ -17,7 +17,7 @@
 import abc
 import dataclasses
 import functools
-from typing import Literal, Protocol, overload
+from typing import Generic, Literal, Protocol, TypeVar, overload
 
 import coordax as cx
 from dinosaur import horizontal_interpolation
@@ -25,6 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from terrax.core import coordinates
+from terrax.core import patch_geometry
 from terrax.core import typing
 
 
@@ -382,3 +383,882 @@ class BilinearRegridder(LonLatRegridder):
     )
     data = jnp.sum(lon_weights[:, :, jnp.newaxis] * data[lon_indices], axis=1)
     return jnp.sum(lat_weights * data[:, lat_indices], axis=-1)
+
+
+def _jnp_linear_interp_neighbors(
+    target: jax.Array,
+    source: jax.Array,
+    period: float | None = None,
+    uniform_step: float | None = None,
+) -> tuple[jax.Array, jax.Array]:
+  """Returns indices and weights of the source neighbors of `target` points.
+
+  This implements `_linear_interp_neighbors` with JAX primitives to support
+  traced queries. Returning neighbors instead of values (as `jnp.interp` does)
+  lets callers reuse them across fields and scatter onto the source grid with
+  the same weights.
+
+  Args:
+    target: Query coordinates of arbitrary shape. Non-finite queries give NaN
+      weights, so callers replace them first (see `_grid_neighbors`).
+    source: Increasing coordinates of the source nodes.
+    period: Optional period of a periodic coordinate (e.g. 360 for longitude).
+    uniform_step: Spacing of `source` if its nodes are uniformly spaced, which
+      replaces the binary search by `O(1)` arithmetic. With `period`, the nodes
+      must cover the full period, i.e. `period == len(source) * uniform_step`.
+
+  Returns:
+    Integer indices and weights, both with shape `(*target.shape, 2)`.
+  """
+  n_src = len(source)
+  if n_src == 1:
+    # A single node gets the full weight; the second neighbor is a dummy.
+    indices = jnp.zeros((*target.shape, 2), dtype=jnp.int32)
+    weights = jnp.broadcast_to(
+        jnp.array([1.0, 0.0], dtype=target.dtype), (*target.shape, 2)
+    )
+    return indices, weights
+
+  if uniform_step is not None:
+    # Uniform nodes `source[0] + i * uniform_step`: the lower neighbor of the
+    # fractional node index `u` is `floor(u)`, so no search is needed.
+    origin = source[0]
+    if period is not None:
+      # Wrap `u` into [0, n_src); the upper neighbor of the last node is node 0.
+      u = jnp.mod(target - origin, period) / uniform_step
+      lower = jnp.clip(jnp.floor(u).astype(jnp.int32), 0, n_src - 1)
+      upper = jnp.mod(lower + 1, n_src)
+      upper_weight = jnp.clip(u - lower.astype(u.dtype), 0.0, 1.0)
+    else:
+      # Clamp `u` to the node range and keep `upper` in range at the last node.
+      u = jnp.clip((target - origin) / uniform_step, 0.0, float(n_src - 1))
+      lower = jnp.clip(jnp.floor(u).astype(jnp.int32), 0, n_src - 2)
+      upper = lower + 1
+      upper_weight = jnp.clip(u - lower.astype(u.dtype), 0.0, 1.0)
+    indices = jnp.stack([lower, upper], axis=-1)
+    weights = jnp.stack([1.0 - upper_weight, upper_weight], axis=-1)
+    return indices, weights
+
+  # Non-uniform nodes: binary search for the bracketing interval.
+  source = jnp.asarray(source)
+
+  if period is not None:
+    # Wrap queries into [source[0], source[0] + period). Queries past
+    # `source[-1]` interpolate towards node 0, shifted by one period.
+    target = jnp.mod(target - source[0], period) + source[0]
+    upper = jnp.searchsorted(source, target, side='right')
+    lower = jnp.mod(upper - 1, source.size)
+    lower_val = source[lower]
+    safe_upper = jnp.minimum(upper, source.size - 1)
+    upper_val = jnp.where(
+        upper < source.size, source[safe_upper], source[0] + period
+    )
+    upper = jnp.mod(upper, source.size)
+  else:
+    # Outside queries use the outermost interval, with `target` clamped to it.
+    upper = jnp.clip(
+        jnp.searchsorted(source, target, side='right'), 1, source.size - 1
+    )
+    lower = upper - 1
+    lower_val = source[lower]
+    upper_val = source[upper]
+    target = jnp.clip(target, lower_val, upper_val)
+
+  upper_weight = (target - lower_val) / (upper_val - lower_val)
+  indices = jnp.stack([lower, upper], axis=-1)
+  weights = jnp.stack([1.0 - upper_weight, upper_weight], axis=-1)
+  return indices, weights
+
+
+_Leaf = TypeVar('_Leaf', jax.Array, cx.Field)
+
+
+@dataclasses.dataclass(frozen=True)
+class _GridNeighbors(Generic[_Leaf]):
+  """Linear-interpolation neighbors of query points on a 2D grid.
+
+  Along each grid axis, a query has a lower and an upper neighbor node whose
+  linear weights sum to 1 (see `_jnp_linear_interp_neighbors`). Index and
+  weight entries have the query shape plus a trailing axis of size 2. Entries
+  are arrays inside `cx.cmap` kernels (`_GridNeighbors[jax.Array]`) and
+  `cx.Field`s on the query coordinate outside (`_GridNeighbors[cx.Field]`).
+
+  Attributes:
+    valid: Whether the query has finite coordinates. Invalid queries still have
+      in-range indices and finite weights, so they must be masked by callers.
+    x_indices: Lower and upper neighbor indices along the first grid axis
+      (longitude or `patch_x`).
+    x_weights: Linear weights of `x_indices`.
+    y_indices: Lower and upper neighbor indices along the second grid axis
+      (latitude or `patch_y`).
+    y_weights: Linear weights of `y_indices`.
+  """
+
+  valid: _Leaf
+  x_indices: _Leaf
+  x_weights: _Leaf
+  y_indices: _Leaf
+  y_weights: _Leaf
+
+  def nearest_indices(
+      self: '_GridNeighbors[jax.Array]',
+  ) -> tuple[jax.Array, jax.Array]:
+    """Returns the indices of the nearest node along each grid axis."""
+    # The nearest node is the neighbor with the larger weight; at the midpoint
+    # between two nodes (both weights 0.5) the upper neighbor is chosen.
+    x = jnp.where(
+        self.x_weights[..., 1] >= 0.5,
+        self.x_indices[..., 1],
+        self.x_indices[..., 0],
+    )
+    y = jnp.where(
+        self.y_weights[..., 1] >= 0.5,
+        self.y_indices[..., 1],
+        self.y_indices[..., 0],
+    )
+    return x, y
+
+  def bilinear_weights(self: '_GridNeighbors[jax.Array]') -> jax.Array:
+    """Returns the weights of the 4 corner nodes."""
+    # Entry `[..., i, j]` weights node `(x_indices[..., i], y_indices[..., j])`
+    # and is the product of the linear weights along the two axes.
+    return self.x_weights[..., :, None] * self.y_weights[..., None, :]
+
+
+jax.tree_util.register_dataclass(
+    _GridNeighbors,
+    data_fields=('valid', 'x_indices', 'x_weights', 'y_indices', 'y_weights'),
+    meta_fields=(),
+)
+
+
+def _grid_neighbors(
+    x: jax.Array,
+    y: jax.Array,
+    grid_x: jax.Array,
+    grid_y: jax.Array,
+    *,
+    x_period: float | None = None,
+    x_step: float | None = None,
+    y_step: float | None = None,
+) -> _GridNeighbors[jax.Array]:
+  """Locates query points `(x, y)` on the grid with nodes `grid_x x grid_y`.
+
+  Non-finite queries are marked invalid and moved to `(0, 0)` before the
+  lookup. This keeps their indices in range and their weights finite, so they
+  cannot inject NaNs into gathers, scatter-adds or their gradients.
+
+  Args:
+    x: Query coordinates along the first grid axis.
+    y: Query coordinates along the second grid axis, with the shape of `x`.
+    grid_x: Increasing node coordinates along the first grid axis.
+    grid_y: Increasing node coordinates along the second grid axis.
+    x_period: Period of the first grid axis if it is periodic, e.g. 360.
+    x_step: Spacing of `grid_x` if uniform, which enables the `O(1)` lookup.
+    y_step: Spacing of `grid_y` if uniform, which enables the `O(1)` lookup.
+
+  Returns:
+    Neighbors of the query points along both grid axes.
+  """
+  valid = jnp.isfinite(x) & jnp.isfinite(y)
+  x_indices, x_weights = _jnp_linear_interp_neighbors(
+      jnp.where(valid, x, 0.0), grid_x, period=x_period, uniform_step=x_step
+  )
+  y_indices, y_weights = _jnp_linear_interp_neighbors(
+      jnp.where(valid, y, 0.0), grid_y, uniform_step=y_step
+  )
+  return _GridNeighbors(valid, x_indices, x_weights, y_indices, y_weights)
+
+
+def _splat_2d(
+    values: jax.Array,
+    weights: jax.Array,
+    neighbors: _GridNeighbors[jax.Array],
+    grid_shape: tuple[int, int],
+    method: Literal['bilinear', 'nearest'],
+) -> jax.Array:
+  """Splats weighted point values onto a 2D grid as normalized averages.
+
+  Each point deposits `weight * value` and `weight` onto its nearest node
+  (`'nearest'`, i.e. cell-bin averaging) or onto its 4 corner nodes scaled by
+  the bilinear weights (`'bilinear'`, the transpose of bilinear interpolation).
+  Dividing the two sums makes each node the weighted average of the points that
+  reach it. Nodes that no point reaches are NaN. Points that are invalid, or
+  have a non-finite value or a non-positive weight, are skipped.
+
+  Args:
+    values: Point values, shape `[num_points]`.
+    weights: Point weights such as patch blending weights, shape `[num_points]`.
+    neighbors: Neighbors of the points on the target grid.
+    grid_shape: Shape of the target grid.
+    method: How points are deposited, either `'bilinear'` or `'nearest'`.
+
+  Returns:
+    Array with shape `grid_shape`.
+  """
+  valid = (
+      neighbors.valid
+      & jnp.isfinite(values)
+      & jnp.isfinite(weights)
+      & (weights > 0.0)
+  )
+  # Zero out skipped points so they add nothing, and no NaN gradients either.
+  values = jnp.where(valid, values, 0.0)
+  weights = jnp.where(valid, weights, 0.0)
+  value_sum = jnp.zeros(grid_shape, dtype=values.dtype)
+  weight_sum = jnp.zeros(grid_shape, dtype=values.dtype)
+  if method == 'nearest':
+    x, y = neighbors.nearest_indices()
+    value_sum = value_sum.at[x, y].add(weights * values)
+    weight_sum = weight_sum.at[x, y].add(weights)
+  else:
+    corner_weights = weights[:, None, None] * neighbors.bilinear_weights()
+    x, y = jnp.broadcast_arrays(
+        neighbors.x_indices[:, :, None], neighbors.y_indices[:, None, :]
+    )
+    value_sum = value_sum.at[x, y].add(values[:, None, None] * corner_weights)
+    weight_sum = weight_sum.at[x, y].add(corner_weights)
+  reached = weight_sum > 0.0
+  safe_weight_sum = jnp.where(reached, weight_sum, 1.0)
+  return jnp.where(reached, value_sum / safe_weight_sum, jnp.nan)
+
+
+def _splat_out_template(
+    f: cx.Field,
+    patch: coordinates.PatchCoordinate,
+    reduction_dims: tuple[str, ...],
+    *query_fields: cx.Field,
+) -> cx.Coordinate:
+  """Returns the `cx.cmap` output template for splatting `f` from `patch`.
+
+  The splat kernel is vectorized over every named dim of `f` and the query
+  fields that is not reduced, so the template must list all of them. It is
+  `f.coordinate` with `reduction_dims` removed and `patch` replaced by the axes
+  that only the queries carry (e.g. a batch of target patch centers), followed
+  by two positional slots for the target grid axes.
+
+  Args:
+    f: Field to splat, on `patch` and `reduction_dims`.
+    patch: Source patch coordinate of `f`.
+    reduction_dims: Dimensions composited onto the target grid.
+    *query_fields: Query fields of the splat (e.g. footprint coordinates),
+      which may carry axes that `f` does not.
+
+  Returns:
+    Coordinate whose `dims` is the `out_axes` template of the splat kernel.
+  """
+  # Ordered union of the query axes; lon and lat queries usually share them.
+  query_axes = dict.fromkeys(
+      c for q in query_fields  # pylint: disable=g-complex-comprehension
+      for c in cx.coords.canonicalize(q.coordinate)
+  )
+  query_only_axes = [
+      c
+      for c in query_axes
+      if not cx.contains_dims(f, c) and not set(c.dims) & set(reduction_dims)
+  ]
+  slots = cx.coords.compose(
+      *query_only_axes, cx.DummyAxis(None, 1), cx.DummyAxis(None, 1)
+  )
+  template = cx.coords.replace_axes(f.coordinate, patch, slots)
+  for d in reduction_dims:
+    template = cx.coords.replace_axes(
+        template, cx.get_coordinate_part(f, d), cx.Scalar()
+    )
+  return template
+
+
+@jax.tree_util.register_static
+@dataclasses.dataclass(frozen=True)
+class LonLatToSwathInterpolator:
+  """Interpolates fields from a LonLatGrid onto PatchCoordinate query fields.
+
+  Interpolation gathers from the grid in two steps:
+
+  1. `_precompute_neighbors` locates each query with `_grid_neighbors`: the two
+     bracketing nodes along each axis, with longitude periodic (`O(1)` lookup
+     on its uniform spacing) and latitude clamped beyond the outermost grid
+     latitudes. Neighbors depend only on the grid and the queries, so they are
+     computed once per source grid and reused for all fields in a call.
+  2. `'bilinear'` combines the 4 corner nodes with the products of the
+     per-axis linear weights; `'nearest'` takes the node with the larger weight
+     along each axis.
+
+  Queries with a `NaN` longitude or latitude produce `NaN`.
+
+  Attributes:
+    method: Interpolation method, either `'bilinear'` or `'nearest'`.
+    skipna: If True and `method='bilinear'`, renormalizes bilinear weights over
+      non-NaN corner neighbors when a query footprint straddles NaN grid cells.
+    skip_missing: If True, returns fields without a `LonLatGrid` unchanged
+      instead of raising an error.
+    lon_query_key: Key used to extract longitude query field when called on a
+      dict without explicit `lon_query`.
+    lat_query_key: Key used to extract latitude query field when called on a
+      dict without explicit `lat_query`.
+    include_query_fields_in_output: Whether to keep `lon_query_key` and
+      `lat_query_key` in the returned dict when called on a dict.
+  """
+
+  method: Literal['bilinear', 'nearest'] = 'bilinear'
+  skipna: bool = False
+  skip_missing: bool = False
+  lon_query_key: str = 'longitude'
+  lat_query_key: str = 'latitude'
+  include_query_fields_in_output: bool = False
+
+  def __post_init__(self):
+    if self.method not in ('bilinear', 'nearest'):
+      raise ValueError(
+          f"method must be 'bilinear' or 'nearest', got {self.method=!r}."
+      )
+
+  def _validate_queries(
+      self, lon_query: cx.Field, lat_query: cx.Field
+  ) -> None:
+    """Raises if the query fields differ in PatchCoordinate or dims."""
+    patch = cx.coords.extract(
+        lon_query.coordinate, coordinates.PatchCoordinate
+    )
+    lat_patch = cx.coords.extract(
+        lat_query.coordinate, coordinates.PatchCoordinate
+    )
+    if patch != lat_patch or lon_query.dims != lat_query.dims:
+      raise ValueError(
+          'lon_query and lat_query must have matching PatchCoordinate and dims,'
+          f' got {lon_query.coordinate=} vs {lat_query.coordinate=}.'
+      )
+
+  def _precompute_neighbors(
+      self,
+      source_grid: coordinates.LonLatGrid,
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+  ) -> _GridNeighbors[cx.Field]:
+    """Returns the neighbors of the queries on `source_grid`.
+
+    `LonLatGrid` longitudes are uniform and periodic, so they use the `O(1)`
+    lookup, whereas latitudes (e.g. Gaussian) use a binary search.
+
+    Args:
+      source_grid: Source `LonLatGrid`.
+      lon_query: Query longitudes.
+      lat_query: Query latitudes.
+
+    Returns:
+      Neighbors as `cx.Field`s on the query coordinate.
+    """
+    if source_grid.lon_lat_padding != (0, 0):
+      raise ValueError(f'Padded source_grid is not supported: {source_grid=}.')
+    n_lon = source_grid.shape[0]
+    lon_nodes = source_grid.fields['longitude'].data
+    lat_nodes = source_grid.fields['latitude'].data
+
+    def _query_neighbors(
+        lon: jax.Array, lat: jax.Array
+    ) -> _GridNeighbors[jax.Array]:
+      return _grid_neighbors(
+          lon, lat, lon_nodes, lat_nodes, x_period=360.0, x_step=360.0 / n_lon
+      )
+
+    return cx.cmap(_query_neighbors)(lon_query, lat_query)
+
+  def _interpolate_field_with_cache(
+      self,
+      f: cx.Field,
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+      neighbors_cache: dict[coordinates.LonLatGrid, _GridNeighbors[cx.Field]],
+  ) -> cx.Field:
+    """Interpolates `f` onto `(lon_query, lat_query)` using cached neighbors."""
+    try:
+      source_grid = cx.coords.extract(f.coordinate, coordinates.LonLatGrid)
+    except ValueError:
+      if self.skip_missing:
+        return f
+      raise
+    self._validate_queries(lon_query, lat_query)
+    if source_grid not in neighbors_cache:
+      neighbors_cache[source_grid] = self._precompute_neighbors(
+          source_grid, lon_query, lat_query
+      )
+
+    query_axes = [
+        ax for ax in lon_query.coordinate.axes if not cx.contains_dims(f, ax)
+    ]
+    out_coord = cx.coords.replace_axes(
+        f.coordinate, source_grid, cx.coords.compose(*query_axes)
+    )
+
+    def _gather(
+        grid_2d: jax.Array, neighbors: _GridNeighbors[jax.Array]
+    ) -> jax.Array:
+      grid_2d = jnp.asarray(grid_2d)
+      if self.method == 'nearest':
+        x, y = neighbors.nearest_indices()
+        return jnp.where(neighbors.valid, grid_2d[x, y], jnp.nan)
+      corners = grid_2d[neighbors.x_indices[:, None], neighbors.y_indices]
+      weights = neighbors.bilinear_weights()
+      if self.skipna:
+        # Renormalize the weights over the finite corners.
+        finite = jnp.isfinite(corners)
+        weights = jnp.where(finite, weights, 0.0)
+        weight_sum = jnp.sum(weights)
+        has_valid = neighbors.valid & (weight_sum > 0.0)
+        safe_weight_sum = jnp.where(has_valid, weight_sum, 1.0)
+        value = jnp.sum(jnp.where(finite, corners, 0.0) * weights)
+        return jnp.where(has_valid, value / safe_weight_sum, jnp.nan)
+      return jnp.where(neighbors.valid, jnp.sum(weights * corners), jnp.nan)
+
+    return cx.cmap(_gather, out_axes=out_coord.dims)(
+        f.untag(source_grid), neighbors_cache[source_grid]
+    )
+
+  def interpolate_field(
+      self,
+      f: cx.Field,
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+  ) -> cx.Field:
+    """Interpolates Field `f` on LonLatGrid onto `(lon_query, lat_query)`."""
+    return self._interpolate_field_with_cache(f, lon_query, lat_query, {})
+
+  def __call__(
+      self,
+      inputs: cx.Field | dict[str, cx.Field],
+      lon_query: cx.Field | None = None,
+      lat_query: cx.Field | None = None,
+  ) -> cx.Field | dict[str, cx.Field]:
+    if isinstance(inputs, cx.Field):
+      if lon_query is None or lat_query is None:
+        raise ValueError(
+            'lon_query and lat_query must be provided when inputs is a'
+            ' cx.Field.'
+        )
+      return self.interpolate_field(inputs, lon_query, lat_query)
+
+    inputs_copy = inputs.copy()
+    lon_q = inputs_copy.pop(self.lon_query_key, None)
+    lat_q = inputs_copy.pop(self.lat_query_key, None)
+    if lon_query is None:
+      lon_query = lon_q
+    if lat_query is None:
+      lat_query = lat_q
+    if lon_query is None or lat_query is None:
+      raise ValueError(
+          f'Could not find {self.lon_query_key!r} and {self.lat_query_key!r} in'
+          ' inputs and lon_query/lat_query were not provided explicitly.'
+      )
+
+    neighbors_cache: dict[coordinates.LonLatGrid, _GridNeighbors[cx.Field]] = {}
+    outputs = {
+        k: self._interpolate_field_with_cache(
+            v, lon_query, lat_query, neighbors_cache
+        )
+        for k, v in inputs_copy.items()
+    }
+    if self.include_query_fields_in_output:
+      outputs[self.lon_query_key] = lon_query
+      outputs[self.lat_query_key] = lat_query
+    return outputs
+
+
+LonLatToPatchInterpolator = LonLatToSwathInterpolator
+
+
+@jax.tree_util.register_static
+@dataclasses.dataclass(frozen=True)
+class SwathToLonLatInterpolator:
+  """Projects (splats) PatchCoordinate fields onto a target LonLatGrid.
+
+  The reverse of `LonLatToSwathInterpolator`, computed as a scatter:
+
+  1. Footprints along the patch dims and `reduction_dims` are flattened into
+     one set of points, so that overlapping patches composite onto one grid.
+  2. `_grid_neighbors` locates each footprint on `target_grid`, as in
+     `LonLatToSwathInterpolator`.
+  3. `_splat_2d` deposits `weight * value` and `weight` onto the nearest node
+     (`'nearest'`, i.e. cell-bin averaging) or onto the 4 corner nodes scaled
+     by the bilinear weights (`'bilinear'`), and divides the two sums, so that
+     each node is the weighted average of the footprints that reach it.
+     Per-footprint `weights` (e.g. `patch_geometry.patch_blending_weights`)
+     let patch interiors dominate where patches overlap.
+
+  Nodes that no valid footprint reaches are `NaN`.
+
+  Attributes:
+    target_grid: Target `coordinates.LonLatGrid` to project onto.
+    method: Projection method, either `'bilinear'` or `'nearest'`.
+    reduction_dims: Optional tuple of dimension names to composite together with
+      the 2D patch dimensions onto a single `target_grid`.
+    skip_missing: If True, returns fields without a `PatchCoordinate` unchanged
+      instead of raising an error.
+    lon_query_key: Key used to extract longitude field when called on a dict.
+    lat_query_key: Key used to extract latitude field when called on a dict.
+    include_query_fields_in_output: Whether to keep `lon_query_key` and
+      `lat_query_key` in the returned dict when called on a dict.
+  """
+
+  target_grid: coordinates.LonLatGrid
+  method: Literal['bilinear', 'nearest'] = 'bilinear'
+  reduction_dims: tuple[str, ...] = ()
+  skip_missing: bool = False
+  lon_query_key: str = 'longitude'
+  lat_query_key: str = 'latitude'
+  include_query_fields_in_output: bool = False
+
+  def __post_init__(self):
+    object.__setattr__(self, 'reduction_dims', tuple(self.reduction_dims))
+    if self.target_grid.lon_lat_padding != (0, 0):
+      raise ValueError(
+          f'Padded target_grid is not supported: {self.target_grid=}.'
+      )
+    if self.method not in ('bilinear', 'nearest'):
+      raise ValueError(
+          f"method must be 'bilinear' or 'nearest', got {self.method=!r}."
+      )
+
+  def interpolate_field(
+      self,
+      f: cx.Field,
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+      *,
+      weights: cx.Field | None = None,
+  ) -> cx.Field:
+    """Projects Field `f` on a PatchCoordinate onto `self.target_grid`."""
+    try:
+      patch = cx.coords.extract(f.coordinate, coordinates.PatchCoordinate)
+    except ValueError:
+      if self.skip_missing:
+        return f
+      raise
+    lon_patch = cx.coords.extract(
+        lon_query.coordinate, coordinates.PatchCoordinate
+    )
+    lat_patch = cx.coords.extract(
+        lat_query.coordinate, coordinates.PatchCoordinate
+    )
+    if patch != lon_patch or patch != lat_patch:
+      raise ValueError(
+          'f, lon_query, and lat_query must share the same PatchCoordinate, got'
+          f' {patch=}, {lon_patch=}, {lat_patch=}.'
+      )
+
+    dims_to_reduce = (*self.reduction_dims, *patch.dims)
+    f_u = f.order_as(..., *dims_to_reduce).untag(*dims_to_reduce)
+    lon_u = lon_query.order_as(..., *dims_to_reduce).untag(*dims_to_reduce)
+    lat_u = lat_query.order_as(..., *dims_to_reduce).untag(*dims_to_reduce)
+    if weights is None:
+      w_field = cx.field(jnp.ones(patch.shape, dtype=jnp.float32), patch)
+    else:
+      w_field = weights
+    w_bcast = w_field.broadcast_like(lon_query.coordinate)
+    w_u = w_bcast.order_as(..., *dims_to_reduce).untag(*dims_to_reduce)
+
+    lon_nodes = self.target_grid.fields['longitude'].data
+    lat_nodes = self.target_grid.fields['latitude'].data
+    n_lon, n_lat = self.target_grid.shape
+
+    def _splat_to_grid(
+        f_vals: jax.Array,
+        lon_vals: jax.Array,
+        lat_vals: jax.Array,
+        w_vals: jax.Array,
+    ) -> jax.Array:
+      neighbors = _grid_neighbors(
+          lon_vals.ravel(),
+          lat_vals.ravel(),
+          lon_nodes,
+          lat_nodes,
+          x_period=360.0,
+          x_step=360.0 / n_lon,
+      )
+      return _splat_2d(
+          f_vals.ravel(), w_vals.ravel(), neighbors, (n_lon, n_lat), self.method
+      )
+
+    out_template = _splat_out_template(
+        f, patch, self.reduction_dims, lon_query, lat_query
+    )
+    return cx.cmap(_splat_to_grid, out_axes=out_template.dims)(
+        f_u, lon_u, lat_u, w_u
+    ).tag(self.target_grid)
+
+  def __call__(
+      self,
+      inputs: cx.Field | dict[str, cx.Field],
+      lon_query: cx.Field | None = None,
+      lat_query: cx.Field | None = None,
+      *,
+      weights: cx.Field | None = None,
+  ) -> cx.Field | dict[str, cx.Field]:
+    if isinstance(inputs, cx.Field):
+      if lon_query is None or lat_query is None:
+        raise ValueError(
+            'lon_query and lat_query must be provided when inputs is a'
+            ' cx.Field.'
+        )
+      return self.interpolate_field(
+          inputs, lon_query, lat_query, weights=weights
+      )
+
+    inputs_copy = inputs.copy()
+    lon_q = inputs_copy.pop(self.lon_query_key, None)
+    lat_q = inputs_copy.pop(self.lat_query_key, None)
+    if lon_query is None:
+      lon_query = lon_q
+    if lat_query is None:
+      lat_query = lat_q
+    if lon_query is None or lat_query is None:
+      raise ValueError(
+          f'Could not find {self.lon_query_key!r} and {self.lat_query_key!r} in'
+          ' inputs and lon_query/lat_query were not provided explicitly.'
+      )
+
+    outputs = {
+        k: self.interpolate_field(v, lon_query, lat_query, weights=weights)
+        for k, v in inputs_copy.items()
+    }
+    if self.include_query_fields_in_output:
+      outputs[self.lon_query_key] = lon_query
+      outputs[self.lat_query_key] = lat_query
+    return outputs
+
+
+PatchToLonLatInterpolator = SwathToLonLatInterpolator
+
+
+@jax.tree_util.register_static
+@dataclasses.dataclass(frozen=True)
+class PatchToLocalPatchInterpolator:
+  """Co-projects fields from any source PatchCoordinate onto a `LocalGridPatch`.
+
+  The same scatter as `SwathToLonLatInterpolator`, onto a grid that is uniform
+  in its own rotated frame:
+
+  1. `patch_geometry.lon_lat_to_local_patch` rotates the footprint coordinates
+     `(lon_query, lat_query)` into the target frame `(patch_x, patch_y)`
+     centered at `(center_lon, center_lat)`, the inverse SO(3) rotation of
+     `patch_geometry.local_patch_lon_lat`.
+  2. Footprints more than half a cell outside the outermost target nodes are
+     dropped, so that only footprints inside the target cells contribute.
+  3. `_grid_neighbors` (`O(1)` lookup on the uniform nodes) and `_splat_2d`
+     average the remaining footprints onto the target nodes.
+
+  Attributes:
+    target_patch: Target `coordinates.LocalGridPatch` to project onto.
+    method: Projection method, either `'bilinear'` or `'nearest'`.
+    reduction_dims: Optional tuple of source dimension names (e.g.
+      `('satellite', 'patch_index')`) to composite together onto `target_patch`.
+    azimuth_deg: Tangent-plane rotation angle in degrees of `target_patch`.
+    skip_missing: If True, returns fields without a `PatchCoordinate` unchanged.
+    return_coverage_mask: If True and called on a dict, adds a `'coverage_mask'`
+      field (`1.0` where observed, `0.0` where unobserved) to the output dict.
+    lon_query_key: Key used to extract source longitude field from a dict.
+    lat_query_key: Key used to extract source latitude field from a dict.
+  """
+
+  target_patch: coordinates.LocalGridPatch
+  method: Literal['bilinear', 'nearest'] = 'bilinear'
+  reduction_dims: tuple[str, ...] = ()
+  azimuth_deg: float = 0.0
+  skip_missing: bool = False
+  return_coverage_mask: bool = False
+  lon_query_key: str = 'longitude'
+  lat_query_key: str = 'latitude'
+
+  def __post_init__(self):
+    object.__setattr__(self, 'reduction_dims', tuple(self.reduction_dims))
+    if self.method not in ('bilinear', 'nearest'):
+      raise ValueError(
+          f"method must be 'bilinear' or 'nearest', got {self.method=!r}."
+      )
+
+  def _interpolate_field_impl(
+      self,
+      f: cx.Field,
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+      center_lon: cx.Field,
+      center_lat: cx.Field,
+      *,
+      weights: cx.Field | None = None,
+      local_coords: tuple[cx.Field, cx.Field] | None = None,
+  ) -> cx.Field:
+    """Projects a single field onto `target_patch` using cached local coords."""
+    try:
+      src_patch = cx.coords.extract(f.coordinate, coordinates.PatchCoordinate)
+    except ValueError:
+      if self.skip_missing:
+        return f
+      raise
+    lon_patch = cx.coords.extract(
+        lon_query.coordinate, coordinates.PatchCoordinate
+    )
+    lat_patch = cx.coords.extract(
+        lat_query.coordinate, coordinates.PatchCoordinate
+    )
+    if src_patch != lon_patch or src_patch != lat_patch:
+      raise ValueError(
+          'f, lon_query, and lat_query must share the same PatchCoordinate, got'
+          f' {src_patch=}, {lon_patch=}, {lat_patch=}.'
+      )
+
+    if local_coords is None:
+      xi_deg, eta_deg = patch_geometry.lon_lat_to_local_patch(
+          lon_query,
+          lat_query,
+          center_lon,
+          center_lat,
+          azimuth_deg=self.azimuth_deg,
+      )
+    else:
+      xi_deg, eta_deg = local_coords
+
+    dims_to_reduce = (*self.reduction_dims, *src_patch.dims)
+    f_u = f.order_as(..., *dims_to_reduce).untag(*dims_to_reduce)
+    xi_u = xi_deg.order_as(..., *dims_to_reduce).untag(*dims_to_reduce)
+    eta_u = eta_deg.order_as(..., *dims_to_reduce).untag(*dims_to_reduce)
+    if weights is None:
+      ones = jnp.ones(src_patch.shape, dtype=jnp.float32)
+      w_field = cx.field(ones, src_patch)
+    else:
+      w_field = weights
+    w_bcast = w_field.broadcast_like(lon_query.coordinate)
+    w_u = w_bcast.order_as(..., *dims_to_reduce).untag(*dims_to_reduce)
+
+    x_nodes = jnp.asarray(self.target_patch.fields['patch_x'].data)
+    y_nodes = jnp.asarray(self.target_patch.fields['patch_y'].data)
+    nx, ny = self.target_patch.shape
+    dx = self.target_patch.dx_deg
+    dy = self.target_patch.dy_deg
+
+    def _splat_to_local(
+        f_vals: jax.Array,
+        xi_vals: jax.Array,
+        eta_vals: jax.Array,
+        w_vals: jax.Array,
+    ) -> jax.Array:
+      xi = xi_vals.ravel()
+      eta = eta_vals.ravel()
+      neighbors = _grid_neighbors(
+          xi, eta, x_nodes, y_nodes, x_step=dx, y_step=dy
+      )
+      # Keep footprints inside the target cells, i.e. within half a cell of the
+      # outermost nodes; the lookup would clamp the others onto edge nodes.
+      in_bounds = (
+          (xi >= x_nodes[0] - 0.5 * dx)
+          & (xi <= x_nodes[-1] + 0.5 * dx)
+          & (eta >= y_nodes[0] - 0.5 * dy)
+          & (eta <= y_nodes[-1] + 0.5 * dy)
+      )
+      neighbors = dataclasses.replace(
+          neighbors, valid=neighbors.valid & in_bounds
+      )
+      return _splat_2d(
+          f_vals.ravel(), w_vals.ravel(), neighbors, (nx, ny), self.method
+      )
+
+    # `xi_deg` carries the axes of the queries and of both patch centers.
+    out_template = _splat_out_template(
+        f, src_patch, self.reduction_dims, xi_deg
+    )
+    return cx.cmap(_splat_to_local, out_axes=out_template.dims)(
+        f_u, xi_u, eta_u, w_u
+    ).tag(self.target_patch)
+
+  def interpolate_field(
+      self,
+      f: cx.Field,
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+      center_lon: cx.Field,
+      center_lat: cx.Field,
+      *,
+      weights: cx.Field | None = None,
+  ) -> cx.Field:
+    """Projects `f` onto `self.target_patch` at `(center_lon, center_lat)`."""
+    return self._interpolate_field_impl(
+        f, lon_query, lat_query, center_lon, center_lat, weights=weights
+    )
+
+  def __call__(
+      self,
+      inputs: cx.Field | dict[str, cx.Field],
+      center_lon: cx.Field,
+      center_lat: cx.Field,
+      lon_query: cx.Field | None = None,
+      lat_query: cx.Field | None = None,
+      *,
+      weights: cx.Field | None = None,
+  ) -> cx.Field | dict[str, cx.Field]:
+    if isinstance(inputs, cx.Field):
+      if lon_query is None or lat_query is None:
+        raise ValueError(
+            'lon_query and lat_query must be provided when inputs is a'
+            ' cx.Field.'
+        )
+      return self.interpolate_field(
+          inputs,
+          lon_query,
+          lat_query,
+          center_lon,
+          center_lat,
+          weights=weights,
+      )
+
+    inputs_copy = inputs.copy()
+    lon_q = inputs_copy.pop(self.lon_query_key, None)
+    lat_q = inputs_copy.pop(self.lat_query_key, None)
+    if lon_query is None:
+      lon_query = lon_q
+    if lat_query is None:
+      lat_query = lat_q
+    if lon_query is None or lat_query is None:
+      raise ValueError(
+          f'Could not find {self.lon_query_key!r} and {self.lat_query_key!r} in'
+          ' inputs and lon_query/lat_query were not provided explicitly.'
+      )
+
+    local_coords = patch_geometry.lon_lat_to_local_patch(
+        lon_query,
+        lat_query,
+        center_lon,
+        center_lat,
+        azimuth_deg=self.azimuth_deg,
+    )
+    outputs = {
+        k: self._interpolate_field_impl(
+            v,
+            lon_query,
+            lat_query,
+            center_lon,
+            center_lat,
+            weights=weights,
+            local_coords=local_coords,
+        )
+        for k, v in inputs_copy.items()
+    }
+    if self.return_coverage_mask:
+      unit_footprint = cx.cmap(
+          lambda lon, lat: jnp.where(
+              jnp.isfinite(lon) & jnp.isfinite(lat), jnp.float32(1.0), jnp.nan
+          )
+      )(lon_query, lat_query)
+      cov_splat = self._interpolate_field_impl(
+          unit_footprint,
+          lon_query,
+          lat_query,
+          center_lon,
+          center_lat,
+          weights=weights,
+          local_coords=local_coords,
+      )
+      outputs['coverage_mask'] = cx.cmap(
+          lambda a: jnp.isfinite(a).astype(jnp.float32)
+      )(cov_splat)
+    return outputs
+
+
+SwathToLocalPatchInterpolator = PatchToLocalPatchInterpolator
