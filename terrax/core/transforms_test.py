@@ -1427,6 +1427,570 @@ class TransformsTest(parameterized.TestCase):
     )
     self.assertEqual(actual.keys(), expected.keys())
 
+  def test_fill_nans(self):
+    x = cx.SizedAxis('x', 2)
+    inputs = {
+        'a': cx.field(jnp.array([1.0, jnp.nan]), x),
+        'b': cx.field(jnp.array([jnp.nan, 2.0]), x),
+        'c': cx.field(jnp.array([3.0, 4.0]), x),
+    }
+
+    with self.subTest('default_fill_zero_all_keys'):
+      transform = transforms.FillNaNs()
+      actual = transform(inputs)
+      expected = {
+          'a': cx.field(jnp.array([1.0, 0.0]), x),
+          'b': cx.field(jnp.array([0.0, 2.0]), x),
+          'c': cx.field(jnp.array([3.0, 4.0]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('fill_mean_specific_keys'):
+      transform = transforms.FillNaNs(keys=['a'], value='mean')
+      actual = transform(inputs)
+      expected = {
+          'a': cx.field(jnp.array([1.0, 1.0]), x),
+          'b': cx.field(jnp.array([jnp.nan, 2.0]), x),
+          'c': cx.field(jnp.array([3.0, 4.0]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+  def test_full_like(self):
+    x = cx.SizedAxis('x', 2)
+    inputs = {
+        'longitude': cx.field(jnp.array([10.0, 20.0]), x),
+        'other': cx.field(jnp.array([1.0, 2.0]), x),
+    }
+    with self.subTest('nan_default'):
+      transform = transforms.FullLike(keys=['a', 'b'], like='longitude')
+      actual = transform(inputs)
+      nans = cx.field(jnp.array([jnp.nan, jnp.nan]), x)
+      chex.assert_trees_all_equal(actual, {'a': nans, 'b': nans})
+
+    with self.subTest('custom_fill_value'):
+      transform = transforms.FullLike(keys=['a'], like='other', fill_value=0.0)
+      actual = transform(inputs)
+      chex.assert_trees_all_equal(actual, {'a': cx.field(jnp.zeros(2), x)})
+
+  def test_sigmoid_gate(self):
+    x = cx.SizedAxis('x', 3)
+    inputs = {
+        'delta': cx.field(jnp.array([2.0, 2.0, 2.0]), x),
+        'gate': cx.field(jnp.array([-100.0, 0.0, 100.0]), x),
+        'other': cx.field(jnp.ones(3), x),
+    }
+    with self.subTest('default_bias'):
+      transform = transforms.SigmoidGate('delta', 'gate', out_key='embedding')
+      actual = transform(inputs)
+      expected = {'embedding': cx.field(jnp.array([0.0, 1.0, 2.0]), x)}
+      chex.assert_trees_all_close(actual, expected)
+
+    with self.subTest('bias_shifts_logits_and_include_remaining'):
+      transform = transforms.SigmoidGate(
+          'delta',
+          'gate',
+          out_key='embedding',
+          gate_bias=-100.0,
+          include_remaining=True,
+      )
+      actual = transform(inputs)
+      self.assertEqual(set(actual), {'embedding', 'other'})
+      # Shifted logits [-200, -100, 0] give gates [0, 0, 0.5].
+      np.testing.assert_allclose(
+          actual['embedding'].data, jnp.array([0.0, 0.0, 1.0])
+      )
+      chex.assert_trees_all_equal(actual['other'], inputs['other'])
+
+  def test_apply_mask(self):
+    x = cx.SizedAxis('x', 2)
+    inputs = {
+        'mask': cx.field(jnp.array([True, False]), x),
+        'a': cx.field(jnp.array([1.0, jnp.nan]), x),
+        'b': cx.field(jnp.array([jnp.nan, 4.0]), x),
+    }
+
+    with self.subTest('zero_multiply_all_keys'):
+      transform = transforms.ApplyMask('mask', apply_method='zero_multiply')
+      actual = transform(inputs)
+      # Note: zero_multiply does jnp.where(mask, v, 0)
+      # expected[b] = [3, 0], expected[a] = [1, 0]
+      expected = {
+          'mask': inputs['mask'] * cx.field(jnp.array([0.0, 1.0]), x),
+          'a': cx.field(jnp.array([0.0, jnp.nan]), x),
+          'b': cx.field(jnp.array([jnp.nan, 4.0]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('nan_to_0_specific_key'):
+      transform = transforms.ApplyMask(
+          'mask', apply_method='nan_to_0', keys=['b']
+      )
+      actual = transform(inputs)
+      expected = {
+          'mask': inputs['mask'],
+          'a': cx.field(jnp.array([1.0, jnp.nan]), x),
+          'b': cx.field(jnp.array([0.0, 4.0]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('nan_to_0_include_remaining_false'):
+      transform = transforms.ApplyMask(
+          'mask',
+          apply_method='nan_to_0',
+          keys='mask',
+          invert=True,
+          include_remaining=False,
+      )
+      actual = transform(inputs)
+      expected = {
+          'a': cx.field(jnp.array([1.0, jnp.nan]), x),
+          'b': cx.field(jnp.array([0.0, 4.0]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+  def test_where(self):
+    x = cx.SizedAxis('x', 2)
+    inputs = {
+        'mask': cx.field(jnp.array([True, False]), x),
+        'a': cx.field(jnp.array([1.0, 2.0]), x),
+    }
+    transform_true = transforms.ScaleFields(cx.field(10.0))
+    transform_false = transforms.ScaleFields(cx.field(100.0))
+    transform = transforms.Where('mask', transform_true, transform_false)
+    actual = transform(inputs)
+    expected = {'a': cx.field(jnp.array([10.0, 200.0]), x)}
+    chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('broadcast_true_branch_and_preserve_dims'):
+      y = cx.SizedAxis('y', 3)
+      broadcast_inputs = {
+          'mask': cx.field(jnp.array([True, False]), x),
+          'a': cx.field(jnp.ones((3, 2)), y, x),
+      }
+      true_1d = transforms.PrescribedFields(
+          {'a': cx.field(jnp.array([10.0, 20.0, 30.0]), y)}
+      )
+      false_2d = transforms.SelectKeys('a')
+      actual_bcast = transforms.Where('mask', true_1d, false_2d)(
+          broadcast_inputs
+      )
+      expected_bcast = {
+          'a': cx.field(
+              jnp.array([[10.0, 1.0], [20.0, 1.0], [30.0, 1.0]]), y, x
+          )
+      }
+      chex.assert_trees_all_equal(actual_bcast, expected_bcast)
+
+  def test_compute_masks_combine_and_reduce(self):
+    x = cx.SizedAxis('x', 2)
+    c = cx.SizedAxis('c', 2)
+    inputs = {
+        'a': cx.field(jnp.array([[1.0, jnp.nan], [2.0, 3.0]]), x, c),
+        'b': cx.field(jnp.array([[jnp.nan, 4.0], [5.0, 6.0]]), x, c),
+    }
+    with self.subTest('reduce_c'):
+      transform = transforms.ComputeMasks(
+          'isnan',
+          combine_method='any',
+          reduce_dims=('c',),
+          output_key='master_mask',
+      )
+      actual = transform(inputs)
+      expected = {'master_mask': cx.field(jnp.array([True, False]), x)}
+      chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('reduce_x'):
+      transform = transforms.ComputeMasks(
+          'isnan',
+          combine_method='any',
+          reduce_dims=('x',),
+          output_key='master_mask',
+      )
+      actual = transform(inputs)
+      expected = {'master_mask': cx.field(jnp.array([True, True]), c)}
+      chex.assert_trees_all_equal(actual, expected)
+
+  def test_compute_masks_reduce_dims_follows_de_morgan(self):
+    """Dimensional reduction always follows De Morgan, not combine_method.
+
+    The reduce_op used when collapsing `reduce_dims` is determined solely by
+    the mask method via De Morgan's law:
+      - 'isnan'  → jnp.any  ("flag if *any* element along the dim is NaN")
+      - 'notnan' → jnp.all  ("flag only if *all* elements along the dim are ok")
+    """
+    x = cx.SizedAxis('x', 2)
+    c = cx.SizedAxis('c', 2)
+    inputs = {
+        # x=0: one NaN; x=1: clean
+        'a': cx.field(jnp.array([[1.0, jnp.nan], [2.0, 3.0]]), x, c),
+        # x=0: one NaN; x=1: all NaN
+        'b': cx.field(jnp.array([[jnp.nan, 4.0], [jnp.nan, jnp.nan]]), x, c),
+    }
+
+    with self.subTest('isnan_combine_all'):
+      transform = transforms.ComputeMasks(
+          'isnan',
+          combine_method='all',
+          reduce_dims=('c',),
+          output_key='master_mask',
+      )
+      actual = transform(inputs)
+      # isnan + combine='all': reduce_op should be jnp.any (De Morgan).
+      # Per-key masks after reduce: a→[True, False], b→[True, True].
+      # combine='all': [True & True, False & True] = [True, False].
+      expected = {'master_mask': cx.field(jnp.array([True, False]), x)}
+      chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('notnan_combine_any'):
+      transform = transforms.ComputeMasks(
+          'notnan',
+          combine_method='any',
+          reduce_dims=('c',),
+          output_key='master_mask',
+      )
+      actual = transform(inputs)
+      # notnan + combine='any': reduce_op should be jnp.all (De Morgan).
+      # Per-key masks after reduce: a→[False, True], b→[False, False].
+      # combine='any' (logical_or): [F|F, T|F] = [False, True].
+      expected = {'master_mask': cx.field(jnp.array([False, True]), x)}
+      chex.assert_trees_all_equal(actual, expected)
+
+  def test_where_include_remaining(self):
+    x = cx.SizedAxis('x', 2)
+    inputs = {
+        'mask': cx.field(jnp.array([True, False]), x),
+        'a': cx.field(jnp.array([1.0, 2.0]), x),
+        'untouched': cx.field(jnp.array([5.0, 5.0]), x),
+    }
+    transform_true = transforms.Sequential([
+        transforms.SelectKeys('a'),
+        transforms.ScaleFields(cx.field(10.0)),
+    ])
+    transform_false = transforms.Sequential([
+        transforms.SelectKeys('a'),
+        transforms.ScaleFields(cx.field(100.0)),
+    ])
+    transform = transforms.Where(
+        'mask', transform_true, transform_false, include_remaining=True
+    )
+    actual = transform(inputs)
+    expected = {
+        'a': cx.field(jnp.array([10.0, 200.0]), x),
+        'mask': cx.field(jnp.array([True, False]), x),
+        'untouched': cx.field(jnp.array([5.0, 5.0]), x),
+    }
+    chex.assert_trees_all_equal(actual, expected)
+
+  def test_elementwise_binary_op_custom_types(self):
+
+    time = jdt.Datetime.from_isoformat('1993-03-21:03:04:12')
+    dt = jdt.Timedelta.from_timedelta64(np.timedelta64(22, 'h'))
+    inputs = {'time': cx.field(time)}
+    operands = {'time': cx.field(dt)}
+
+    op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
+        operator.add, operands
+    )
+    actual = op_transform(inputs)
+    expected_time = time + dt
+    expected = {'time': cx.field(expected_time)}
+    chex.assert_trees_all_equal(actual, expected)
+
+  def test_elementwise_binary_op(self):
+    x = cx.SizedAxis('x', 2)
+    inputs = {
+        'a': cx.field(jnp.array([1.0, 2.0]), x),
+        'b': cx.field(jnp.array([5.0, 6.0]), x),
+        'c': cx.field(jnp.array([7.0, 8.0]), x),
+    }
+    operands = {
+        'a': cx.field(jnp.array([10.0, 11.0]), x),
+        'b': cx.field(jnp.array([12.0, 13.0]), x),
+    }
+    op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
+        'add', operands, include_remaining=True
+    )
+    actual = op_transform(inputs)
+    expected = {
+        'a': cx.field(jnp.array([11.0, 13.0]), x),
+        'b': cx.field(jnp.array([17.0, 19.0]), x),
+        'c': cx.field(jnp.array([7.0, 8.0]), x),
+    }
+    chex.assert_trees_all_equal(actual, expected)
+
+  def test_elementwise_logical_op(self):
+    x = cx.SizedAxis('x', 2)
+    inputs = {
+        'a': cx.field(jnp.array([1.0, 4.0]), x),
+        'b': cx.field(jnp.array([5.0, 2.0]), x),
+    }
+    operands = {
+        'a': cx.field(jnp.array([2.0, 3.0]), x),
+        'b': cx.field(jnp.array([2.0, 3.0]), x),
+    }
+
+    with self.subTest('less_than'):
+      op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
+          'less_than', operands
+      )
+      actual = op_transform(inputs)
+      expected = {
+          'a': cx.field(jnp.array([True, False]), x),
+          'b': cx.field(jnp.array([False, True]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('greater_than'):
+      op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
+          'greater_than', operands
+      )
+      actual = op_transform(inputs)
+      expected = {
+          'a': cx.field(jnp.array([False, True]), x),
+          'b': cx.field(jnp.array([True, False]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('less_equal'):
+      operands_eq = {
+          'a': cx.field(jnp.array([1.0, 3.0]), x),
+          'b': cx.field(jnp.array([2.0, 2.0]), x),
+      }
+      op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
+          'less_equal', operands_eq
+      )
+      actual = op_transform(inputs)
+      expected = {
+          'a': cx.field(jnp.array([True, False]), x),
+          'b': cx.field(jnp.array([False, True]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+    with self.subTest('greater_equal'):
+      operands_eq = {
+          'a': cx.field(jnp.array([1.0, 3.0]), x),
+          'b': cx.field(jnp.array([2.0, 2.0]), x),
+      }
+      op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
+          'greater_equal', operands_eq
+      )
+      actual = op_transform(inputs)
+      expected = {
+          'a': cx.field(jnp.array([True, True]), x),
+          'b': cx.field(jnp.array([True, True]), x),
+      }
+      chex.assert_trees_all_equal(actual, expected)
+
+  def test_project_onto_basis(self):
+    x = cx.SizedAxis('x', 2)
+    y = cx.SizedAxis('y', 3)
+    inputs = {
+        'a': cx.field(jnp.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]), y, x),
+        'b': cx.field(jnp.array([-1.0, -2.0]), x),
+    }
+    basis = {
+        'a': cx.field(jnp.ones((3, 2)), y, x),
+        'b': cx.field(jnp.array([0.5, 1.0]), x),
+    }
+    # a dot basis_a over x: [3.0, 7.0, 11.0]
+    # b dot basis_b over x: -2.5 (broadcast over y -> [-2.5, -2.5, -2.5])
+    # total = [0.5, 4.5, 8.5]
+    transform = transforms.ProjectOntoBasis(
+        to_basis_transform=transforms.PrescribedFields(basis),
+        out_key='proj',
+        dims_to_contract=('x',),
+    )
+    actual = transform(inputs)
+    self.assertIn('proj', actual)
+    expected_proj = cx.field(jnp.array([0.5, 4.5, 8.5]), y)
+    chex.assert_trees_all_close(actual['proj'], expected_proj)
+
+  def test_project_onto_basis_with_missing_dims(self):
+    x = cx.SizedAxis('x', 2)
+    inputs = {
+        'a': cx.field(jnp.array([1.0, 2.0]), x),
+        'b': cx.field(10.0),  # scalar field, missing 'x' entirely
+    }
+    basis = {
+        'a': cx.field(jnp.array([0.5, 1.0]), x),
+        'b': cx.field(2.0),
+    }
+    # a dot basis_a over x: 1*0.5 + 2*1.0 = 2.5
+    # b dot basis_b over x (which doesn't exist, treats as scalar): 10*2 = 20.0
+    # total = 22.5
+    transform = transforms.ProjectOntoBasis(
+        to_basis_transform=transforms.PrescribedFields(basis),
+        out_key='proj',
+        dims_to_contract=('x',),
+        allow_missing=True,
+    )
+    actual = transform(inputs)
+    self.assertIn('proj', actual)
+    chex.assert_trees_all_close(actual['proj'], cx.field(22.5))
+
+  def test_concat_fields(self):
+    batch = cx.SizedAxis('batch', 2)
+    cell = cx.SizedAxis('cell', 2)
+    feat = cx.SizedAxis('features', 3)
+    token = cx.SizedAxis('token', 4)
+    f_a = cx.field(jnp.arange(12.0).reshape(2, 2, 3), batch, cell, feat)
+    f_b = cx.field(jnp.arange(100.0, 112.0).reshape(2, 2, 3), batch, cell, feat)
+    f_keep = cx.field(jnp.ones((2, 3)), batch, feat)
+    inputs = {'b': f_b, 'a': f_a, 'keep': f_keep}
+
+    with self.subTest('middle_axis_coord_out_axis'):
+      actual = transforms.ConcatFields(
+          cell,
+          out_key='tokens',
+          out_axis=token,
+          keys=('a', 'b'),
+          include_remaining=True,
+      )(inputs)
+      expected_tokens = cx.field(
+          jnp.concatenate([f_a.data, f_b.data], axis=1), batch, token, feat
+      )
+      self.assertSameElements(actual.keys(), ['tokens', 'keep'])
+      cx.testing.assert_fields_allclose(actual['tokens'], expected_tokens)
+      cx.testing.assert_fields_allclose(actual['keep'], f_keep)
+
+    with self.subTest('unequal_lengths_str_axis'):
+      unequal = {
+          'first': cx.field(jnp.ones((2, 2, 3)), batch, 'x', feat),
+          'second': cx.field(jnp.zeros((2, 3, 3)), batch, 'x', feat),
+      }
+      out = transforms.ConcatFields('x', out_key='merged', out_axis='y')(
+          unequal
+      )
+      expected = cx.field(
+          jnp.concatenate(
+              [unequal['first'].data, unequal['second'].data], axis=1
+          ),
+          batch,
+          'y',
+          feat,
+      )
+      cx.testing.assert_fields_allclose(out['merged'], expected)
+
+    with self.subTest('errors'):
+      with self.assertRaisesRegex(ValueError, 'no fields to concatenate'):
+        transforms.ConcatFields('cell', out_key='t', out_axis='t', keys=())(
+            inputs
+        )
+      with self.assertRaisesRegex(ValueError, 'collides with an unselected'):
+        transforms.ConcatFields(
+            cell,
+            out_key='keep',
+            out_axis='t',
+            keys=('a',),
+            include_remaining=True,
+        )(inputs)
+      xy = cx.coords.compose(batch, cell)
+      unnamed = cx.DummyAxis(None, 2)
+      with self.assertRaisesRegex(
+          ValueError, '`axis` must be a named 1D coordinate'
+      ):
+        transforms.ConcatFields(xy, out_key='t', out_axis='t')
+      with self.assertRaisesRegex(
+          ValueError, '`axis` must be a named 1D coordinate'
+      ):
+        transforms.ConcatFields(unnamed, out_key='t', out_axis='t')
+      with self.assertRaisesRegex(
+          ValueError, '`out_axis` must be a named 1D coordinate'
+      ):
+        transforms.ConcatFields(cell, out_key='t', out_axis=xy)
+      with self.assertRaisesRegex(
+          ValueError, '`out_axis` must be a named 1D coordinate'
+      ):
+        transforms.ConcatFields(cell, out_key='t', out_axis=unnamed)
+
+  def test_patchify_lon_lat_grid(self):
+    with self.subTest('middle_axes_jit_and_vmap'):
+      src = coordinates.LonLatGrid(8, 6, 'equiangular')
+      dst = coordinates.LonLatGrid(2, 3, 'equiangular')
+      arr = jnp.arange(2 * 8 * 6 * 3, dtype=jnp.float32).reshape(2, 8, 6, 3)
+      f_in = cx.field(arr, 'batch', src, 'level')
+      tx = transforms.PatchifyLonLatGrid(dst, patch_dims=('p_lon', 'p_lat'))
+      out = nnx.jit(tx)(f_in)
+      cx.testing.assert_fields_equal(
+          jax.jit(lambda m, x: m(x))(tx, f_in), out
+      )
+      self.assertEqual(
+          out.dims,
+          ('batch', 'longitude', 'latitude', 'p_lon', 'p_lat', 'level'),
+      )
+      self.assertEqual(out.shape, (2, 2, 3, 4, 2, 3))
+      self.assertEqual(
+          cx.coords.extract(out.coordinate, coordinates.LonLatGrid), dst
+      )
+      np.testing.assert_array_equal(  # patch size 4x2 at 0, 0 --> 0:4, 0:2.
+          out.data[:, 0, 0, :, :, :], arr[:, :4, :2, :]
+      )
+      np.testing.assert_array_equal(  # patch size 4x2 at 1, 2 --> 4:8, 4:6.
+          out.data[:, 1, 2, :, :, :], arr[:, 4:, 4:, :]
+      )
+      vmapped = jax.vmap(lambda s: tx(cx.field(s, src, 'level')).data)(arr)
+      np.testing.assert_array_equal(vmapped, out.data)
+
+    with self.subTest('gauss_grid_and_skip_missing'):
+      src = coordinates.LonLatGrid.TL63()
+      dst = coordinates.LonLatGrid.T21()
+      inputs = {
+          'grid_var': cx.field(jnp.full(src.shape, 2.0), src),
+          'station_var': cx.field(jnp.ones(5), 'station'),
+      }
+      out = transforms.PatchifyLonLatGrid(dst, skip_missing=True)(inputs)
+      self.assertEqual(out['grid_var'].shape, (64, 32, 2, 2))
+      self.assertEqual(
+          cx.coords.extract(out['grid_var'].coordinate, coordinates.LonLatGrid),
+          dst,
+      )
+      cx.testing.assert_fields_equal(out['station_var'], inputs['station_var'])
+
+    with self.subTest('regrid_then_patchify'):
+      poles_src = coordinates.LonLatGrid(128, 65, 'equiangular_with_poles')
+      regrid_then_patchify = transforms.Sequential([
+          transforms.Regrid(
+              interpolators.ConservativeRegridder(coordinates.LonLatGrid.TL63())
+          ),
+          transforms.PatchifyLonLatGrid(coordinates.LonLatGrid.T21()),
+      ])
+      out_tl = regrid_then_patchify(
+          {'tp': cx.field(jnp.ones(poles_src.shape), poles_src)}
+      )['tp']
+      self.assertEqual(out_tl.shape, (64, 32, 2, 2))
+      np.testing.assert_allclose(out_tl.data, 1.0, atol=1e-6)
+
+    with self.subTest('errors'):
+      padded = coordinates.LonLatGrid(8, 4, lon_lat_padding=(2, 0))
+      with self.assertRaisesRegex(ValueError, 'unpadded `target_grid`'):
+        transforms.PatchifyLonLatGrid(padded)
+      with self.assertRaisesRegex(ValueError, 'distinct non-empty'):
+        transforms.PatchifyLonLatGrid(
+            coordinates.LonLatGrid.F2(), patch_dims=('p', 'p')
+        )
+      tx_f2 = transforms.PatchifyLonLatGrid(coordinates.LonLatGrid.F2())
+      with self.assertRaisesRegex(ValueError, 'fully labeled'):
+        tx_f2(
+            cx.field(jnp.zeros((2, 16, 8)), None, coordinates.LonLatGrid.F4())
+        )
+      with self.assertRaisesRegex(ValueError, 'unpadded source grid'):
+        tx_f2(cx.field(jnp.zeros(padded.shape), padded))
+      bad_div = coordinates.LonLatGrid(10, 4)
+      with self.assertRaisesRegex(ValueError, 'divisible'):
+        tx_f2(cx.field(jnp.zeros(bad_div.shape), bad_div))
+      poles_grid = coordinates.LonLatGrid(16, 8, 'equiangular_with_poles')
+      with self.assertRaisesRegex(ValueError, 'latitude_spacing'):
+        transforms.PatchifyLonLatGrid(
+            coordinates.LonLatGrid(8, 4, 'equiangular_with_poles')
+        )(cx.field(jnp.zeros(poles_grid.shape), poles_grid))
+      shifted_dst = coordinates.LonLatGrid.F2(longitude_offset=float(np.pi))
+      with self.assertRaisesRegex(ValueError, 'longitude_offset'):
+        transforms.PatchifyLonLatGrid(shifted_dst)(
+            cx.field(jnp.zeros((16, 8)), coordinates.LonLatGrid.F4())
+        )
+      with self.assertRaises(ValueError):
+        tx_f2(cx.field(jnp.ones(4), 'x'))
+
 
 class ExtractLocalPatchFromGridTest(parameterized.TestCase):
 
@@ -2103,6 +2667,7 @@ class SanitizedNanGradTransformTest(parameterized.TestCase):
         in_grads_san['a'].data[1:], in_grads_ref['a'].data[1:]
     )
 
+
 class NestedTransformTest(parameterized.TestCase):
 
   def test_single_transform(self):
@@ -2165,482 +2730,6 @@ class NestedTransformTest(parameterized.TestCase):
         "No default or key-specific transform for in_key='missing_key'",
     ):
       transform(inputs)
-
-  def test_fill_nans(self):
-    x = cx.SizedAxis('x', 2)
-    inputs = {
-        'a': cx.field(jnp.array([1.0, jnp.nan]), x),
-        'b': cx.field(jnp.array([jnp.nan, 2.0]), x),
-        'c': cx.field(jnp.array([3.0, 4.0]), x),
-    }
-
-    with self.subTest('default_fill_zero_all_keys'):
-      transform = transforms.FillNaNs()
-      actual = transform(inputs)
-      expected = {
-          'a': cx.field(jnp.array([1.0, 0.0]), x),
-          'b': cx.field(jnp.array([0.0, 2.0]), x),
-          'c': cx.field(jnp.array([3.0, 4.0]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('fill_mean_specific_keys'):
-      transform = transforms.FillNaNs(keys=['a'], value='mean')
-      actual = transform(inputs)
-      expected = {
-          'a': cx.field(jnp.array([1.0, 1.0]), x),
-          'b': cx.field(jnp.array([jnp.nan, 2.0]), x),
-          'c': cx.field(jnp.array([3.0, 4.0]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-  def test_full_like(self):
-    x = cx.SizedAxis('x', 2)
-    inputs = {
-        'longitude': cx.field(jnp.array([10.0, 20.0]), x),
-        'other': cx.field(jnp.array([1.0, 2.0]), x),
-    }
-    with self.subTest('nan_default'):
-      transform = transforms.FullLike(keys=['a', 'b'], like='longitude')
-      actual = transform(inputs)
-      nans = cx.field(jnp.array([jnp.nan, jnp.nan]), x)
-      chex.assert_trees_all_equal(actual, {'a': nans, 'b': nans})
-
-    with self.subTest('custom_fill_value'):
-      transform = transforms.FullLike(keys=['a'], like='other', fill_value=0.0)
-      actual = transform(inputs)
-      chex.assert_trees_all_equal(actual, {'a': cx.field(jnp.zeros(2), x)})
-
-  def test_sigmoid_gate(self):
-    x = cx.SizedAxis('x', 3)
-    inputs = {
-        'delta': cx.field(jnp.array([2.0, 2.0, 2.0]), x),
-        'gate': cx.field(jnp.array([-100.0, 0.0, 100.0]), x),
-        'other': cx.field(jnp.ones(3), x),
-    }
-    with self.subTest('default_bias'):
-      transform = transforms.SigmoidGate('delta', 'gate', out_key='embedding')
-      actual = transform(inputs)
-      expected = {'embedding': cx.field(jnp.array([0.0, 1.0, 2.0]), x)}
-      chex.assert_trees_all_close(actual, expected)
-
-    with self.subTest('bias_shifts_logits_and_include_remaining'):
-      transform = transforms.SigmoidGate(
-          'delta',
-          'gate',
-          out_key='embedding',
-          gate_bias=-100.0,
-          include_remaining=True,
-      )
-      actual = transform(inputs)
-      self.assertEqual(set(actual), {'embedding', 'other'})
-      # Shifted logits [-200, -100, 0] give gates [0, 0, 0.5].
-      np.testing.assert_allclose(
-          actual['embedding'].data, jnp.array([0.0, 0.0, 1.0])
-      )
-      chex.assert_trees_all_equal(actual['other'], inputs['other'])
-
-  def test_apply_mask(self):
-    x = cx.SizedAxis('x', 2)
-    inputs = {
-        'mask': cx.field(jnp.array([True, False]), x),
-        'a': cx.field(jnp.array([1.0, jnp.nan]), x),
-        'b': cx.field(jnp.array([jnp.nan, 4.0]), x),
-    }
-
-    with self.subTest('zero_multiply_all_keys'):
-      transform = transforms.ApplyMask('mask', apply_method='zero_multiply')
-      actual = transform(inputs)
-      # Note: zero_multiply does jnp.where(mask, v, 0)
-      # expected[b] = [3, 0], expected[a] = [1, 0]
-      expected = {
-          'mask': inputs['mask'] * cx.field(jnp.array([0.0, 1.0]), x),
-          'a': cx.field(jnp.array([0.0, jnp.nan]), x),
-          'b': cx.field(jnp.array([jnp.nan, 4.0]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('nan_to_0_specific_key'):
-      transform = transforms.ApplyMask(
-          'mask', apply_method='nan_to_0', keys=['b']
-      )
-      actual = transform(inputs)
-      expected = {
-          'mask': inputs['mask'],
-          'a': cx.field(jnp.array([1.0, jnp.nan]), x),
-          'b': cx.field(jnp.array([0.0, 4.0]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('nan_to_0_include_remaining_false'):
-      transform = transforms.ApplyMask(
-          'mask',
-          apply_method='nan_to_0',
-          keys='mask',
-          invert=True,
-          include_remaining=False,
-      )
-      actual = transform(inputs)
-      expected = {
-          'a': cx.field(jnp.array([1.0, jnp.nan]), x),
-          'b': cx.field(jnp.array([0.0, 4.0]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-  def test_where(self):
-    x = cx.SizedAxis('x', 2)
-    inputs = {
-        'mask': cx.field(jnp.array([True, False]), x),
-        'a': cx.field(jnp.array([1.0, 2.0]), x),
-    }
-    transform_true = transforms.ScaleFields(cx.field(10.0))
-    transform_false = transforms.ScaleFields(cx.field(100.0))
-    transform = transforms.Where('mask', transform_true, transform_false)
-    actual = transform(inputs)
-    expected = {'a': cx.field(jnp.array([10.0, 200.0]), x)}
-    chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('broadcast_true_branch_and_preserve_dims'):
-      y = cx.SizedAxis('y', 3)
-      broadcast_inputs = {
-          'mask': cx.field(jnp.array([True, False]), x),
-          'a': cx.field(jnp.ones((3, 2)), y, x),
-      }
-      true_1d = transforms.PrescribedFields(
-          {'a': cx.field(jnp.array([10.0, 20.0, 30.0]), y)}
-      )
-      false_2d = transforms.SelectKeys('a')
-      actual_bcast = transforms.Where('mask', true_1d, false_2d)(
-          broadcast_inputs
-      )
-      expected_bcast = {
-          'a': cx.field(
-              jnp.array([[10.0, 1.0], [20.0, 1.0], [30.0, 1.0]]), y, x
-          )
-      }
-      chex.assert_trees_all_equal(actual_bcast, expected_bcast)
-
-  def test_compute_masks_combine_and_reduce(self):
-    x = cx.SizedAxis('x', 2)
-    c = cx.SizedAxis('c', 2)
-    inputs = {
-        'a': cx.field(jnp.array([[1.0, jnp.nan], [2.0, 3.0]]), x, c),
-        'b': cx.field(jnp.array([[jnp.nan, 4.0], [5.0, 6.0]]), x, c),
-    }
-    with self.subTest('reduce_c'):
-      transform = transforms.ComputeMasks(
-          'isnan',
-          combine_method='any',
-          reduce_dims=('c',),
-          output_key='master_mask',
-      )
-      actual = transform(inputs)
-      expected = {'master_mask': cx.field(jnp.array([True, False]), x)}
-      chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('reduce_x'):
-      transform = transforms.ComputeMasks(
-          'isnan',
-          combine_method='any',
-          reduce_dims=('x',),
-          output_key='master_mask',
-      )
-      actual = transform(inputs)
-      expected = {'master_mask': cx.field(jnp.array([True, True]), c)}
-      chex.assert_trees_all_equal(actual, expected)
-
-  def test_compute_masks_reduce_dims_follows_de_morgan(self):
-    """Dimensional reduction always follows De Morgan, not combine_method.
-
-    The reduce_op used when collapsing `reduce_dims` is determined solely by
-    the mask method via De Morgan's law:
-      - 'isnan'  → jnp.any  ("flag if *any* element along the dim is NaN")
-      - 'notnan' → jnp.all  ("flag only if *all* elements along the dim are ok")
-    """
-    x = cx.SizedAxis('x', 2)
-    c = cx.SizedAxis('c', 2)
-    inputs = {
-        # x=0: one NaN; x=1: clean
-        'a': cx.field(jnp.array([[1.0, jnp.nan], [2.0, 3.0]]), x, c),
-        # x=0: one NaN; x=1: all NaN
-        'b': cx.field(jnp.array([[jnp.nan, 4.0], [jnp.nan, jnp.nan]]), x, c),
-    }
-
-    with self.subTest('isnan_combine_all'):
-      transform = transforms.ComputeMasks(
-          'isnan',
-          combine_method='all',
-          reduce_dims=('c',),
-          output_key='master_mask',
-      )
-      actual = transform(inputs)
-      # isnan + combine='all': reduce_op should be jnp.any (De Morgan).
-      # Per-key masks after reduce: a→[True, False], b→[True, True].
-      # combine='all': [True & True, False & True] = [True, False].
-      expected = {'master_mask': cx.field(jnp.array([True, False]), x)}
-      chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('notnan_combine_any'):
-      transform = transforms.ComputeMasks(
-          'notnan',
-          combine_method='any',
-          reduce_dims=('c',),
-          output_key='master_mask',
-      )
-      actual = transform(inputs)
-      # notnan + combine='any': reduce_op should be jnp.all (De Morgan).
-      # Per-key masks after reduce: a→[False, True], b→[False, False].
-      # combine='any' (logical_or): [F|F, T|F] = [False, True].
-      expected = {'master_mask': cx.field(jnp.array([False, True]), x)}
-      chex.assert_trees_all_equal(actual, expected)
-
-  def test_where_include_remaining(self):
-    x = cx.SizedAxis('x', 2)
-    inputs = {
-        'mask': cx.field(jnp.array([True, False]), x),
-        'a': cx.field(jnp.array([1.0, 2.0]), x),
-        'untouched': cx.field(jnp.array([5.0, 5.0]), x),
-    }
-    transform_true = transforms.Sequential([
-        transforms.SelectKeys('a'),
-        transforms.ScaleFields(cx.field(10.0)),
-    ])
-    transform_false = transforms.Sequential([
-        transforms.SelectKeys('a'),
-        transforms.ScaleFields(cx.field(100.0)),
-    ])
-    transform = transforms.Where(
-        'mask', transform_true, transform_false, include_remaining=True
-    )
-    actual = transform(inputs)
-    expected = {
-        'a': cx.field(jnp.array([10.0, 200.0]), x),
-        'mask': cx.field(jnp.array([True, False]), x),
-        'untouched': cx.field(jnp.array([5.0, 5.0]), x),
-    }
-    chex.assert_trees_all_equal(actual, expected)
-
-  def test_elementwise_binary_op_custom_types(self):
-
-    time = jdt.Datetime.from_isoformat('1993-03-21:03:04:12')
-    dt = jdt.Timedelta.from_timedelta64(np.timedelta64(22, 'h'))
-    inputs = {'time': cx.field(time)}
-    operands = {'time': cx.field(dt)}
-
-    op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
-        operator.add, operands
-    )
-    actual = op_transform(inputs)
-    expected_time = time + dt
-    expected = {'time': cx.field(expected_time)}
-    chex.assert_trees_all_equal(actual, expected)
-
-  def test_elementwise_binary_op(self):
-    x = cx.SizedAxis('x', 2)
-    inputs = {
-        'a': cx.field(jnp.array([1.0, 2.0]), x),
-        'b': cx.field(jnp.array([5.0, 6.0]), x),
-        'c': cx.field(jnp.array([7.0, 8.0]), x),
-    }
-    operands = {
-        'a': cx.field(jnp.array([10.0, 11.0]), x),
-        'b': cx.field(jnp.array([12.0, 13.0]), x),
-    }
-    op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
-        'add', operands, include_remaining=True
-    )
-    actual = op_transform(inputs)
-    expected = {
-        'a': cx.field(jnp.array([11.0, 13.0]), x),
-        'b': cx.field(jnp.array([17.0, 19.0]), x),
-        'c': cx.field(jnp.array([7.0, 8.0]), x),
-    }
-    chex.assert_trees_all_equal(actual, expected)
-
-  def test_elementwise_logical_op(self):
-    x = cx.SizedAxis('x', 2)
-    inputs = {
-        'a': cx.field(jnp.array([1.0, 4.0]), x),
-        'b': cx.field(jnp.array([5.0, 2.0]), x),
-    }
-    operands = {
-        'a': cx.field(jnp.array([2.0, 3.0]), x),
-        'b': cx.field(jnp.array([2.0, 3.0]), x),
-    }
-
-    with self.subTest('less_than'):
-      op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
-          'less_than', operands
-      )
-      actual = op_transform(inputs)
-      expected = {
-          'a': cx.field(jnp.array([True, False]), x),
-          'b': cx.field(jnp.array([False, True]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('greater_than'):
-      op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
-          'greater_than', operands
-      )
-      actual = op_transform(inputs)
-      expected = {
-          'a': cx.field(jnp.array([False, True]), x),
-          'b': cx.field(jnp.array([True, False]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('less_equal'):
-      operands_eq = {
-          'a': cx.field(jnp.array([1.0, 3.0]), x),
-          'b': cx.field(jnp.array([2.0, 2.0]), x),
-      }
-      op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
-          'less_equal', operands_eq
-      )
-      actual = op_transform(inputs)
-      expected = {
-          'a': cx.field(jnp.array([True, False]), x),
-          'b': cx.field(jnp.array([False, True]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-    with self.subTest('greater_equal'):
-      operands_eq = {
-          'a': cx.field(jnp.array([1.0, 3.0]), x),
-          'b': cx.field(jnp.array([2.0, 2.0]), x),
-      }
-      op_transform = transforms.EntrywiseBinaryOp.with_prescribed_fields(
-          'greater_equal', operands_eq
-      )
-      actual = op_transform(inputs)
-      expected = {
-          'a': cx.field(jnp.array([True, True]), x),
-          'b': cx.field(jnp.array([True, True]), x),
-      }
-      chex.assert_trees_all_equal(actual, expected)
-
-  def test_project_onto_basis(self):
-    x = cx.SizedAxis('x', 2)
-    y = cx.SizedAxis('y', 3)
-    inputs = {
-        'a': cx.field(jnp.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]), y, x),
-        'b': cx.field(jnp.array([-1.0, -2.0]), x),
-    }
-    basis = {
-        'a': cx.field(jnp.ones((3, 2)), y, x),
-        'b': cx.field(jnp.array([0.5, 1.0]), x),
-    }
-    # a dot basis_a over x: [3.0, 7.0, 11.0]
-    # b dot basis_b over x: -2.5 (broadcast over y -> [-2.5, -2.5, -2.5])
-    # total = [0.5, 4.5, 8.5]
-    transform = transforms.ProjectOntoBasis(
-        to_basis_transform=transforms.PrescribedFields(basis),
-        out_key='proj',
-        dims_to_contract=('x',),
-    )
-    actual = transform(inputs)
-    self.assertIn('proj', actual)
-    expected_proj = cx.field(jnp.array([0.5, 4.5, 8.5]), y)
-    chex.assert_trees_all_close(actual['proj'], expected_proj)
-
-  def test_project_onto_basis_with_missing_dims(self):
-    x = cx.SizedAxis('x', 2)
-    inputs = {
-        'a': cx.field(jnp.array([1.0, 2.0]), x),
-        'b': cx.field(10.0),  # scalar field, missing 'x' entirely
-    }
-    basis = {
-        'a': cx.field(jnp.array([0.5, 1.0]), x),
-        'b': cx.field(2.0),
-    }
-    # a dot basis_a over x: 1*0.5 + 2*1.0 = 2.5
-    # b dot basis_b over x (which doesn't exist, treats as scalar): 10*2 = 20.0
-    # total = 22.5
-    transform = transforms.ProjectOntoBasis(
-        to_basis_transform=transforms.PrescribedFields(basis),
-        out_key='proj',
-        dims_to_contract=('x',),
-        allow_missing=True,
-    )
-    actual = transform(inputs)
-    self.assertIn('proj', actual)
-    chex.assert_trees_all_close(actual['proj'], cx.field(22.5))
-
-  def test_concat_fields(self):
-    batch = cx.SizedAxis('batch', 2)
-    cell = cx.SizedAxis('cell', 2)
-    feat = cx.SizedAxis('features', 3)
-    token = cx.SizedAxis('token', 4)
-    f_a = cx.field(jnp.arange(12.0).reshape(2, 2, 3), batch, cell, feat)
-    f_b = cx.field(jnp.arange(100.0, 112.0).reshape(2, 2, 3), batch, cell, feat)
-    f_keep = cx.field(jnp.ones((2, 3)), batch, feat)
-    inputs = {'b': f_b, 'a': f_a, 'keep': f_keep}
-
-    with self.subTest('middle_axis_coord_out_axis'):
-      actual = transforms.ConcatFields(
-          cell,
-          out_key='tokens',
-          out_axis=token,
-          keys=('a', 'b'),
-          include_remaining=True,
-      )(inputs)
-      expected_tokens = cx.field(
-          jnp.concatenate([f_a.data, f_b.data], axis=1), batch, token, feat
-      )
-      self.assertSameElements(actual.keys(), ['tokens', 'keep'])
-      cx.testing.assert_fields_allclose(actual['tokens'], expected_tokens)
-      cx.testing.assert_fields_allclose(actual['keep'], f_keep)
-
-    with self.subTest('unequal_lengths_str_axis'):
-      unequal = {
-          'first': cx.field(jnp.ones((2, 2, 3)), batch, 'x', feat),
-          'second': cx.field(jnp.zeros((2, 3, 3)), batch, 'x', feat),
-      }
-      out = transforms.ConcatFields('x', out_key='merged', out_axis='y')(
-          unequal
-      )
-      expected = cx.field(
-          jnp.concatenate(
-              [unequal['first'].data, unequal['second'].data], axis=1
-          ),
-          batch,
-          'y',
-          feat,
-      )
-      cx.testing.assert_fields_allclose(out['merged'], expected)
-
-    with self.subTest('errors'):
-      with self.assertRaisesRegex(ValueError, 'no fields to concatenate'):
-        transforms.ConcatFields('cell', out_key='t', out_axis='t', keys=())(
-            inputs
-        )
-      with self.assertRaisesRegex(ValueError, 'collides with an unselected'):
-        transforms.ConcatFields(
-            cell,
-            out_key='keep',
-            out_axis='t',
-            keys=('a',),
-            include_remaining=True,
-        )(inputs)
-      xy = cx.coords.compose(batch, cell)
-      unnamed = cx.DummyAxis(None, 2)
-      with self.assertRaisesRegex(
-          ValueError, '`axis` must be a named 1D coordinate'
-      ):
-        transforms.ConcatFields(xy, out_key='t', out_axis='t')
-      with self.assertRaisesRegex(
-          ValueError, '`axis` must be a named 1D coordinate'
-      ):
-        transforms.ConcatFields(unnamed, out_key='t', out_axis='t')
-      with self.assertRaisesRegex(
-          ValueError, '`out_axis` must be a named 1D coordinate'
-      ):
-        transforms.ConcatFields(cell, out_key='t', out_axis=xy)
-      with self.assertRaisesRegex(
-          ValueError, '`out_axis` must be a named 1D coordinate'
-      ):
-        transforms.ConcatFields(cell, out_key='t', out_axis=unnamed)
 
 
 if __name__ == '__main__':
