@@ -1176,6 +1176,22 @@ class TransformsTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, 'Key temp not found'):
         transform(inputs_missing)
 
+    with self.subTest('empty_keys_skips_coarse_reference'):
+      failing_coarse = transforms.WrapFn(
+          lambda _: (_ for _ in ()).throw(AssertionError('should not run')),
+          out_keys='precip',
+      )
+      noop_transform = transforms.ConstrainToCoarse(
+          raw_hres_transform=raw_hres_transform,
+          ref_coarse_transform=failing_coarse,
+          coarse_grid=coarse_grid,
+          hres_grid=hres_grid,
+          keys=(),
+      )
+      chex.assert_trees_all_close(
+          noop_transform(inputs), raw_hres_transform(inputs)
+      )
+
   def test_velocity_div_curl_roundtrip(self):
     ylm_map = spherical_harmonics.YlmMapper(
         truncation_rule='cubic',

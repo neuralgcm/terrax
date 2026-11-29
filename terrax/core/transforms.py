@@ -2380,6 +2380,8 @@ class ConstrainToCoarse(TransformABC):
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     hres_outputs = self.raw_hres_transform(inputs)
+    if not self.keys:
+      return hres_outputs
     coarse_outputs = self.ref_coarse_transform(inputs)
 
     for key in self.keys:
