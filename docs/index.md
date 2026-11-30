@@ -60,12 +60,12 @@ layers_towers_transforms_tutorial.ipynb
 :caption: Lorenz-96 tutorial series
 
 lorenz96_01_models_and_inference.ipynb
+lorenz96_02_training.ipynb
 ```
 
 ```{toctree}
 :maxdepth: 1
 :caption: Demos
 
-learning_l96_demo.ipynb
 forced_parameterized_coupled_l96.ipynb
 ```
