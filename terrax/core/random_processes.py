@@ -343,8 +343,25 @@ class TapeSampler(Sampler):
     """Resets the internal tape position to the beginning."""
     self.tape_position.set_value(self.tape_position.get_value() * 0)
 
-  def tape_log_prob(self) -> cx.Field:
-    """Computes the log-likelihood of the tape under the stored distribution."""
+  def tape_log_prob(self, reference: cx.Field | None = None) -> cx.Field:
+    """Computes the log-likelihood of the tape under the stored distribution.
+
+    Args:
+      reference: Optional field, broadcastable against the tape, to score
+        deviations from rather than scoring the tape itself.  The prior on a
+        draw is centered on the distribution's own center by default, which is
+        right when nothing is known about it beforehand.  A draw that is known
+        a priori -- for instance one that sets the initial state of an AR(1)
+        process at the start of an assimilation window that continues a
+        previous one -- has its prior centered on that known value instead.
+
+        Note that for a distribution with bounded support this scores the
+        *deviation* against those bounds.
+
+    Returns:
+      The log-probability summed over the tape and sample dimensions, for the
+      tape entries drawn so far.
+    """
     if not isinstance(self.sampler, DistributionSampler):
       raise ValueError(
           'Wrapped sampler must be a DistributionSampler to compute log-prob'
@@ -353,6 +370,8 @@ class TapeSampler(Sampler):
     tape = self.tape.get_value()
     tape_axis = cx.get_coordinate_part(tape, self.tape_axis)
     tape_length = tape_axis.shape[0]
+    if reference is not None:
+      tape = tape - reference
     mask = cx.field(jnp.arange(tape_length), tape_axis) < idx
     log_prob_fn = cx.cmap(self.sampler.distribution.log_prob)
     masked_log_prob = cx.cmap(lambda lp, m: jnp.where(m, lp, 0.0))(

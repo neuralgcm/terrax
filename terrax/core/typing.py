@@ -141,6 +141,14 @@ class Coupling(SimulationVariable):
   """Variables that represent the coupling state of the simulation."""
 
 
+class Control(nnx.Variable):
+  """Variables that hold control values optimized by data assimilation."""
+
+
+class ControlParams(nnx.Variable):
+  """Variables that hold fixed parameters of data assimilation controls."""
+
+
 State = TypeVar('State')
 
 

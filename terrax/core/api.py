@@ -375,9 +375,25 @@ class VectorizedModel(Model):
         self, vectorization_specs, clone_all=clone_all
     )
 
-  def _vec_coord_for_filter(
+  def vector_axis_for(
       self, state_filter: nnx.filterlib.Filter
   ) -> cx.Coordinate:
+    """Returns the coordinate along which the state in `state_filter` varies.
+
+    For a model vectorized with `to_vectorized({typing.Prognostic: batch})`,
+    `vector_axis_for(typing.Prognostic)` returns `batch`, which is the axis to
+    pass to `run_vectorized` to map a function over the prognostic state.
+
+    Args:
+      state_filter: Filter selecting the model state, e.g. `typing.Prognostic`.
+
+    Returns:
+      The vectorization coordinate of the vectorized filter that `state_filter`
+      is a subset of, or that of `...` if it is a subset of none of them.
+
+    Raises:
+      ValueError: If `state_filter` is a subset of several vectorized filters.
+    """
     candidates = []
     for k, v in self.vector_axes.items():
       if k != ... and module_utils.is_filter_subset(state_filter, k):
@@ -398,7 +414,7 @@ class VectorizedModel(Model):
     def run_assimilate(model, inputs):
       return model.assimilate(inputs)
 
-    v_axis = self._vec_coord_for_filter(typing.Prognostic)
+    v_axis = self.vector_axis_for(typing.Prognostic)
     self.run_vectorized(run_assimilate, v_axis, inputs)
 
   def advance(self) -> None:
@@ -407,7 +423,7 @@ class VectorizedModel(Model):
     def run_advance(model):
       return model.advance()
 
-    v_axis = self._vec_coord_for_filter(typing.Prognostic)
+    v_axis = self.vector_axis_for(typing.Prognostic)
     self.run_vectorized(run_advance, v_axis)
 
   def observe(self, queries: typing.Queries) -> typing.Observation:
@@ -416,7 +432,7 @@ class VectorizedModel(Model):
     def run_observe(model, q):
       return model.observe(q)
 
-    v_axis = self._vec_coord_for_filter(typing.Prognostic)
+    v_axis = self.vector_axis_for(typing.Prognostic)
     return self.run_vectorized(run_observe, v_axis, queries)
 
   @property
@@ -444,7 +460,7 @@ class VectorizedModel(Model):
     def update_dynamic(model, inputs):
       model.update_dynamic_inputs(inputs)
 
-    v_axis = self._vec_coord_for_filter(typing.DynamicInput)
+    v_axis = self.vector_axis_for(typing.DynamicInput)
     self.run_vectorized(update_dynamic, v_axis, dynamic_inputs)
 
   @module_utils.ensure_unchanged_state_structure
@@ -454,7 +470,7 @@ class VectorizedModel(Model):
     def init_rng(model, inputs):
       model.initialize_random_processes(inputs)
 
-    v_axis = self._vec_coord_for_filter(typing.Randomness)
+    v_axis = self.vector_axis_for(typing.Randomness)
     self.run_vectorized(init_rng, v_axis, rng)
 
   @module_utils.ensure_unchanged_state_structure
@@ -464,7 +480,7 @@ class VectorizedModel(Model):
     def run_reset_diagnostic(model):
       model.reset_diagnostic_state()
 
-    v_axis = self._vec_coord_for_filter(typing.Diagnostic)
+    v_axis = self.vector_axis_for(typing.Diagnostic)
     self.run_vectorized(run_reset_diagnostic, v_axis)
 
   def diagnostic_values(self) -> typing.Pytree:
@@ -473,7 +489,7 @@ class VectorizedModel(Model):
     def run_get_diagnostic_values(model):
       return model.diagnostic_values()
 
-    v_axis = self._vec_coord_for_filter(typing.Diagnostic)
+    v_axis = self.vector_axis_for(typing.Diagnostic)
     return self.run_vectorized(run_get_diagnostic_values, v_axis)
 
   @property

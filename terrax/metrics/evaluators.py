@@ -462,3 +462,7 @@ jax.tree_util.register_dataclass(
     meta_fields=['evaluator_weights'],
     drop_fields=['is_loss_evaluator'],
 )
+
+
+# Any of the evaluators above; all provide `evaluate` and `evaluate_total`.
+EvaluatorLike = Evaluator | FlattenedEvaluator | NestedEvaluators

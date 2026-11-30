@@ -15,7 +15,9 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
+import coordax as cx
 import jax
+import jax.numpy as jnp
 import numpy as np
 from terrax.core import pytree_utils
 from terrax.core import typing
@@ -305,6 +307,29 @@ class PytreeUtilsTest(parameterized.TestCase):
     """Tests that filter_nested_dict works as expected."""
     actual = pytree_utils.filter_nested_dict(filter_fn, dictionary)
     chex.assert_trees_all_equal(actual, expected)
+
+
+class FieldTreeUtilsTest(parameterized.TestCase):
+
+  def test_strip_fields_and_as_fields_like_roundtrip(self):
+    k = cx.SizedAxis('k', 3)
+    tree = {'a': {'x': cx.field(jnp.arange(3.0), k)}, 'b': jnp.ones(2)}
+    stripped = pytree_utils.strip_fields(tree)
+    self.assertIsInstance(stripped['a']['x'], jax.Array)
+    restored = pytree_utils.as_fields_like(stripped, tree)
+    self.assertEqual(restored['a']['x'].coordinate, k)
+    np.testing.assert_array_equal(restored['a']['x'].data, jnp.arange(3.0))
+    np.testing.assert_array_equal(restored['b'], tree['b'])
+
+  def test_select_like(self):
+    dictionary = {'a': {'x': 1, 'y': 2}, 'b': {'z': 3}, 'c': 4}
+    like = {'a': {'x': None}, 'c': None}
+    actual = pytree_utils.select_like(dictionary, like)
+    self.assertEqual(actual, {'a': {'x': 1}, 'c': 4})
+
+  def test_select_like_raises_on_missing_keys(self):
+    with self.assertRaisesRegex(KeyError, 'missing'):
+      pytree_utils.select_like({'a': {'x': 1}}, {'a': {'missing': None}})
 
 
 if __name__ == '__main__':

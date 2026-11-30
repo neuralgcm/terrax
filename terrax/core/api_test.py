@@ -315,6 +315,22 @@ class ModelApiTest(parameterized.TestCase):
           v2.vectorized_model.steady_increment, model.steady_increment
       )
 
+  def test_vector_axis_for(self):
+    """Tests the vectorization coordinates returned for state filters."""
+    v_model = self.model.to_vectorized({typing.Prognostic: self.batch_axis})
+    v_model = v_model.to_vectorized({typing.Randomness: self.ensemble_axis})
+    with self.subTest('vectorized_filter'):
+      self.assertEqual(
+          v_model.vector_axis_for(typing.Prognostic), self.batch_axis
+      )
+      self.assertEqual(
+          v_model.vector_axis_for(typing.Randomness), self.ensemble_axis
+      )
+    with self.subTest('remainder'):
+      self.assertEqual(v_model.vector_axis_for(typing.Diagnostic), cx.Scalar())
+    with self.subTest('ambiguous_filter'):
+      with self.assertRaisesRegex(ValueError, 'cannot identify vectorization'):
+        v_model.vector_axis_for(nnx.All(typing.Prognostic, typing.Randomness))
   def test_raises_on_pytree_state_change(self):
     """Tests that ensure_unchanged_state_structure raise."""
     with self.subTest('assimilate_with_batched_input'):

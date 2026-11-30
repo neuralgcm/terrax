@@ -19,6 +19,7 @@ import dataclasses
 import functools
 from typing import Any, Callable, Mapping
 
+import coordax as cx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -252,3 +253,62 @@ def filter_nested_dict(
     elif filter_fn(v):
       result[k] = v
   return result
+
+
+def select_like(
+    dictionary: Mapping[str, Any], like: Mapping[str, Any]
+) -> dict[str, Any]:
+  """Returns the entries of `dictionary` for the keys of `like`.
+
+  Args:
+    dictionary: The dictionary to select from.
+    like: Dictionary whose keys are selected. Nested dictionaries are selected
+      recursively.
+
+  Returns:
+    A new dictionary with the entries of `dictionary` for the keys of `like`.
+
+  Raises:
+    KeyError: If a key of `like` is missing from `dictionary`.
+  """
+  result = {}
+  for k, v in like.items():
+    if k not in dictionary:
+      raise KeyError(f'{k!r} is not in {sorted(dictionary)}')
+    value = dictionary[k]
+    if isinstance(v, dict) and isinstance(value, dict):
+      value = select_like(value, v)
+    result[k] = value
+  return result
+
+
+def strip_fields(tree: typing.Pytree) -> typing.Pytree:
+  """Returns `tree` with every `cx.Field` replaced by its data.
+
+  Useful for code that maps over raw arrays, e.g. optimizers that reduce a
+  pytree to norms and inner products. `as_fields_like` restores the fields.
+
+  Args:
+    tree: Pytree that may contain `cx.Field` leaves.
+
+  Returns:
+    `tree` with the data of every field in its place.
+  """
+  return jax.tree.map(
+      lambda x: x.data if cx.is_field(x) else x, tree, is_leaf=cx.is_field
+  )
+
+
+def as_fields_like(tree: typing.Pytree, like: typing.Pytree) -> typing.Pytree:
+  """Returns `tree` with arrays wrapped as fields on the coordinates of `like`.
+
+  Args:
+    tree: Pytree of arrays with the structure of `strip_fields(like)`.
+    like: Pytree whose `cx.Field` leaves provide the coordinates.
+
+  Returns:
+    `tree` with every leaf at the position of a field of `like` wrapped on the
+    coordinate of that field. Other leaves are kept unchanged.
+  """
+  wrap = lambda f, x: cx.field(x, f.coordinate) if cx.is_field(f) else x
+  return jax.tree.map(wrap, like, tree, is_leaf=cx.is_field)
