@@ -21,6 +21,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from terrax.core import boundaries
 from terrax.core import standard_layers
 
 
@@ -715,6 +716,123 @@ class StandardLayersTest(parameterized.TestCase):
     np.testing.assert_allclose(y.mean(axis=-1), 0.0, atol=1e-4)
     np.testing.assert_allclose(y.var(axis=-1), 1.0, atol=1e-3)
 
+  @parameterized.parameters(
+      dict(
+          input_size=2,
+          patch_shape=(12, 22),
+          output_size=3,
+          kernel_size=(3, 3),
+          dilation=1,
+          use_bias=True,
+      ),
+      dict(
+          input_size=4,
+          patch_shape=(8, 10),
+          output_size=2,
+          kernel_size=(3, 5),
+          dilation=2,
+          use_bias=False,
+      ),
+      dict(
+          input_size=3,
+          patch_shape=(6, 9),
+          output_size=5,
+          kernel_size=(1, 1),
+          dilation=1,
+          use_bias=True,
+      ),
+  )
+  def test_conv_patch(
+      self,
+      input_size: int,
+      patch_shape: tuple[int, int],
+      output_size: int,
+      kernel_size: tuple[int, int],
+      dilation: int,
+      use_bias: bool,
+  ):
+    conv_layer = standard_layers.ConvPatch(
+        input_size=input_size,
+        output_size=output_size,
+        kernel_size=kernel_size,
+        dilation=dilation,
+        use_bias=use_bias,
+        rngs=nnx.Rngs(0),
+    )
+    self.assertEmpty(nnx.find_duplicates(conv_layer))
+    self.assertEqual(conv_layer.input_size, input_size)
+    self.assertEqual(conv_layer.output_size, output_size)
+    inputs = jnp.ones((input_size,) + patch_shape)
+    outputs = conv_layer(inputs)
+    self.assertEqual(outputs.shape, (output_size,) + patch_shape)
+    expected = count_conv_params(input_size, kernel_size, output_size, use_bias)
+    self.assertEqual(count_actual_params(conv_layer), expected)
+
+  def test_conv_patch_edge_padding(self):
+    rows = jnp.broadcast_to(jnp.arange(6.0)[:, jnp.newaxis], (1, 6, 8))
+    select_row_above = jnp.zeros((3, 3)).at[0, 1].set(1.0)
+    outputs = _conv_patch_with_kernel(select_row_above)(rows)
+    np.testing.assert_allclose(outputs[:, 0], rows[:, 0])
+    np.testing.assert_allclose(outputs[:, 1:], rows[:, :-1])
+
+  def test_conv_patch_constant_padding(self):
+    rows = jnp.broadcast_to(jnp.arange(6.0)[:, jnp.newaxis], (1, 6, 8))
+    select_row_above = jnp.zeros((3, 3)).at[0, 1].set(1.0)
+    bc = boundaries.PatchBoundary(mode='constant', constant_value=-5.0)
+    outputs = _conv_patch_with_kernel(select_row_above, bc=bc)(rows)
+    np.testing.assert_allclose(outputs[:, 0], -5.0)
+    np.testing.assert_allclose(outputs[:, 1:], rows[:, :-1])
+
+  def test_conv_patch_dilated_kernel(self):
+    rows = jnp.broadcast_to(jnp.arange(6.0)[:, jnp.newaxis], (1, 6, 8))
+    select_row_above = jnp.zeros((3, 3)).at[0, 1].set(1.0)
+    bc = boundaries.PatchBoundary(mode='constant', constant_value=-9.0)
+    conv = _conv_patch_with_kernel(select_row_above, dilation=2, bc=bc)
+    outputs = conv(rows)
+    np.testing.assert_allclose(outputs[:, :2], -9.0)
+    np.testing.assert_allclose(outputs[:, 2:], rows[:, :-2])
+
+  def test_conv_patch_even_kernel(self):
+    rows = jnp.broadcast_to(jnp.arange(6.0)[:, jnp.newaxis], (1, 6, 8))
+    select_row_below = jnp.zeros((2, 2)).at[1, 0].set(1.0)
+    outputs = _conv_patch_with_kernel(select_row_below)(rows)
+    np.testing.assert_allclose(outputs[:, :-1], rows[:, 1:])
+    np.testing.assert_allclose(outputs[:, -1], rows[:, -1])
+
+  def test_cnn_patch(self):
+    cnn_patch = standard_layers.CnnPatch.build_using_factories(
+        input_size=3,
+        output_size=4,
+        hidden_size=6,
+        hidden_layers=1,
+        rngs=nnx.Rngs(0),
+    )
+    self.assertEmpty(nnx.find_duplicates(cnn_patch))
+    self.assertEqual((cnn_patch.input_size, cnn_patch.output_size), (3, 4))
+    self.assertEqual(cnn_patch(jnp.ones((3, 10, 14))).shape, (4, 10, 14))
+    expected_params = count_cnn_conv_params(
+        input_size=3,
+        output_size=4,
+        kernel_size=(3, 3),
+        hidden_size=6,
+        hidden_layers=1,
+        use_bias=True,
+    )
+    self.assertEqual(count_actual_params(cnn_patch), expected_params)
+
+  def test_epd_default_encode_decode(self):
+    epd = standard_layers.Epd.build_using_factories(
+        input_size=5,
+        output_size=2,
+        latent_size=8,
+        num_process_blocks=2,
+        process_factory=standard_layers.Dense1x1,
+        rngs=nnx.Rngs(0),
+    )
+    self.assertIsInstance(epd.encode, standard_layers.Dense1x1)
+    self.assertIsInstance(epd.decode, standard_layers.Dense1x1)
+    self.assertEqual(epd(jnp.ones((5, 10, 14))).shape, (2, 10, 14))
+
 
 def count_actual_params(module: nnx.Module):
   return sum(
@@ -737,7 +855,10 @@ def count_mlp_uniform_params(
 
 
 def count_conv_params(
-    input_size: int, kernel_size: int, output_size: int, use_bias: bool
+    input_size: int,
+    kernel_size: tuple[int, int],
+    output_size: int,
+    use_bias: bool,
 ):
   """Returns the number of parameters in ConvLonLat based on settings."""
   n_w_params = np.prod(kernel_size) * input_size * output_size
@@ -771,6 +892,23 @@ def count_cnn_conv_params(
       hidden_size, kernel_size, output_size, use_bias
   )
   return param_count
+
+
+def _conv_patch_with_kernel(
+    kernel: jax.Array, **kwargs
+) -> standard_layers.ConvPatch:
+  """Returns a single-channel `ConvPatch` without bias that applies `kernel`."""
+  rows, cols = kernel.shape
+  conv = standard_layers.ConvPatch(
+      input_size=1,
+      output_size=1,
+      kernel_size=(rows, cols),
+      use_bias=False,
+      rngs=nnx.Rngs(0),
+      **kwargs,
+  )
+  conv.conv_layer.kernel.set_value(kernel[:, :, jnp.newaxis, jnp.newaxis])
+  return conv
 
 
 if __name__ == '__main__':

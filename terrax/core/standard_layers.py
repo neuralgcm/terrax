@@ -499,7 +499,51 @@ class CnnLevel(nnx.Module):
     return out
 
 
-class ConvLonLat(nnx.Module):
+class _Conv2dWithBoundary(nnx.Module):
+  """2D convolution with a leading channel axis and boundary-condition padding.
+
+  Inputs are padded by `bc` with `(k - 1) * dilation` ghost cells along each
+  axis, split as in `'SAME'` padding, and convolved with `'VALID'` padding, so
+  outputs keep the spatial shape of the inputs.
+  """
+
+  def __init__(
+      self,
+      input_size: int,
+      output_size: int,
+      *,
+      use_bias: bool = True,
+      kernel_size: tuple[int, int] = (3, 3),
+      dilation: int = 1,
+      w_init: nnx.initializers.Initializer = default_w_init,
+      b_init: nnx.initializers.Initializer = default_b_init,
+      bc: boundaries.BoundaryCondition,
+      rngs: nnx.Rngs,
+  ):
+    self.input_size = input_size
+    self.output_size = output_size
+    self.conv_layer = nnx.Conv(
+        in_features=input_size,
+        out_features=output_size,
+        kernel_size=kernel_size,
+        rngs=rngs,
+        padding='VALID',
+        kernel_dilation=dilation,
+        use_bias=use_bias,
+        kernel_init=w_init,
+        bias_init=b_init,
+    )
+    self.bc = bc
+    totals = [(k - 1) * dilation for k in kernel_size]
+    self.pad_width = tuple((t // 2, t - t // 2) for t in totals)
+
+  def __call__(self, inputs: typing.Array) -> jax.Array:
+    pad = jax.vmap(self.bc.pad_array, in_axes=(0, None))
+    outputs = self.conv_layer(jnp.moveaxis(pad(inputs, self.pad_width), 0, -1))
+    return jnp.moveaxis(outputs, -1, 0)
+
+
+class ConvLonLat(_Conv2dWithBoundary):
   """Two dimensional convolution with lon-lat padding and leading channel axis.
 
   This module maps inputs of shape [din, lon, lat] -> [dout, lon, lat],
@@ -518,43 +562,51 @@ class ConvLonLat(nnx.Module):
       b_init: nnx.initializers.Initializer = default_b_init,
       rngs: nnx.Rngs,
   ):
-    self.input_size = input_size
-    self.output_size = output_size
-    self.conv_layer = nnx.Conv(
-        in_features=input_size,
-        out_features=output_size,
-        kernel_size=kernel_size,
-        rngs=rngs,
-        padding='same',
-        kernel_dilation=dilation,
+    super().__init__(
+        input_size=input_size,
+        output_size=output_size,
         use_bias=use_bias,
-        kernel_init=w_init,
-        bias_init=b_init,
+        kernel_size=kernel_size,
+        dilation=dilation,
+        w_init=w_init,
+        b_init=b_init,
+        bc=boundaries.LonLatBoundary(),
+        rngs=rngs,
     )
-    lon_pad = kernel_size[0] * dilation // 2
-    lat_pad = kernel_size[1] * dilation // 2
-    self.bc = boundaries.LonLatBoundary()
-    self.pad_width = ((lon_pad, lon_pad), (lat_pad, lat_pad))
 
-  def __call__(self, inputs: jax.Array) -> jax.Array:
-    @nnx.vmap(in_axes=(None, 0))
-    def pad(bc, x):
-      return bc.pad_array(x, self.pad_width)
 
-    @nnx.vmap(in_axes=(None, 0))
-    def trim(bc, x):
-      return bc.trim_array(x, self.pad_width)
+class ConvPatch(_Conv2dWithBoundary):
+  """Two dimensional convolution on patches with leading channel axis.
 
-    # 1x1 kernels need no ghost cells; skipping pad/trim avoids a no-op copy.
-    needs_padding = any(w != (0, 0) for w in self.pad_width)
-    if needs_padding:
-      inputs = pad(self.bc, inputs)
-    inputs = jnp.moveaxis(inputs, 0, -1)
-    outputs = self.conv_layer(inputs)
-    outputs = jnp.moveaxis(outputs, -1, 0)
-    if needs_padding:
-      outputs = trim(self.bc, outputs)
-    return outputs
+  Maps inputs of shape `[din, row, col] -> [dout, row, col]`. Values beyond the
+  patch edges are filled by `bc` (`PatchBoundary()`, i.e. edge replication, by
+  default).
+  """
+
+  def __init__(
+      self,
+      input_size: int,
+      output_size: int,
+      *,
+      use_bias: bool = True,
+      kernel_size: tuple[int, int] = (3, 3),
+      dilation: int = 1,
+      w_init: nnx.initializers.Initializer = default_w_init,
+      b_init: nnx.initializers.Initializer = default_b_init,
+      bc: boundaries.BoundaryCondition | None = None,
+      rngs: nnx.Rngs,
+  ):
+    super().__init__(
+        input_size=input_size,
+        output_size=output_size,
+        use_bias=use_bias,
+        kernel_size=kernel_size,
+        dilation=dilation,
+        w_init=w_init,
+        b_init=b_init,
+        bc=boundaries.PatchBoundary() if bc is None else bc,
+        rngs=rngs,
+    )
 
 
 def standardize(inputs: jax.Array, epsilon: float = 1e-5) -> jax.Array:
@@ -608,9 +660,9 @@ class Epd(nnx.Module):
       *,
       latent_size: int,
       num_process_blocks: int,
-      encode_factory: UnaryLayerFactory,
+      encode_factory: UnaryLayerFactory = Dense1x1,
       process_factory: UnaryLayerFactory,
-      decode_factory: UnaryLayerFactory,
+      decode_factory: UnaryLayerFactory = Dense1x1,
       pre_decode_normalization_factory: Callable[..., nnx.Module] | None = None,
       post_encode_activation: Callable[[jax.Array], jax.Array] | None = None,
       pre_decode_activation: Callable[[jax.Array], jax.Array] | None = None,
@@ -624,9 +676,9 @@ class Epd(nnx.Module):
       output_size: Size of the outputs.
       latent_size: Size of the latent representation.
       num_process_blocks: Number of residual process blocks.
-      encode_factory: Factory of the encoder layer.
+      encode_factory: Factory of the encoder layer (`Dense1x1` by default).
       process_factory: Factory of the process blocks.
-      decode_factory: Factory of the decoder layer.
+      decode_factory: Factory of the decoder layer (`Dense1x1` by default).
       pre_decode_normalization_factory: Optional factory called as
         `factory(latent_size, rngs=rngs)` for the normalization applied to the
         latents before decoding, e.g. `nnx.LayerNorm`.
@@ -722,12 +774,12 @@ class Sequential(nnx.Module, pytree=False):
 
 
 @nnx.dataclass
-class CnnLonLat(nnx.Module, pytree=False):
-  """CNN that uses ConvLonLat layers and preserves tail axis shape."""
+class _Cnn2dBase(nnx.Module, pytree=False):
+  """Shared multi-layer 2D CNN stack preserving spatial tail shape."""
 
-  conv_layers: Sequence[ConvLonLat] = nnx.data()
+  conv_layers: Sequence[_Conv2dWithBoundary] = nnx.data()
   activation: Callable[[jax.Array], jax.Array]
-  activation_final: Callable[[jax.Array], jax.Array] = lambda x: x
+  activation_final: Callable[[jax.Array], jax.Array] | None = None
   pre_norm: nnx.Module | None = nnx.data(default=None)
 
   @property
@@ -737,6 +789,22 @@ class CnnLonLat(nnx.Module, pytree=False):
   @property
   def output_size(self) -> int:
     return self.conv_layers[-1].output_size
+
+  def __call__(self, inputs: jax.Array) -> jax.Array:
+    if self.pre_norm is not None:
+      inputs = self.pre_norm(inputs)
+    for i, layer in enumerate(self.conv_layers):
+      inputs = layer(inputs)
+      if i != len(self.conv_layers) - 1:
+        inputs = self.activation(inputs)
+    if self.activation_final is not None:
+      inputs = self.activation_final(inputs)
+    return inputs
+
+
+@nnx.dataclass
+class CnnLonLat(_Cnn2dBase, pytree=False):
+  """CNN that uses ConvLonLat layers and preserves tail axis shape."""
 
   @classmethod
   def build_using_factories(
@@ -749,7 +817,7 @@ class CnnLonLat(nnx.Module, pytree=False):
       kernel_size: tuple[int, int] = (3, 3),
       dilation: int = 1,
       activation: Callable[[jax.Array], jax.Array] = jax.nn.gelu,
-      activation_final: Callable[[jax.Array], jax.Array] = lambda x: x,
+      activation_final: Callable[[jax.Array], jax.Array] | None = None,
       use_bias: bool = True,
       w_init: nnx.initializers.Initializer = default_w_init,
       b_init: nnx.initializers.Initializer = default_b_init,
@@ -791,14 +859,92 @@ class CnnLonLat(nnx.Module, pytree=False):
         pre_norm=pre_norm,
     )
 
-  def __call__(self, inputs: jax.Array) -> jax.Array:
-    if self.pre_norm is not None:
-      inputs = self.pre_norm(inputs)
-    for i, layer in enumerate(self.conv_layers):
-      inputs = layer(inputs)
-      if i != len(self.conv_layers) - 1:
-        inputs = self.activation(inputs)
-    return self.activation_final(inputs)
+
+@nnx.dataclass
+class CnnPatch(_Cnn2dBase, pytree=False):
+  """CNN that uses `ConvPatch` layers and preserves tail axis shape."""
+
+  @classmethod
+  def build_using_factories(
+      cls,
+      input_size: int,
+      output_size: int,
+      *,
+      hidden_size: int,
+      hidden_layers: int,
+      kernel_size: tuple[int, int] = (3, 3),
+      dilation: int = 1,
+      bc_factory: Callable[[], boundaries.BoundaryCondition] = (
+          boundaries.PatchBoundary
+      ),
+      activation: Callable[[jax.Array], jax.Array] = jax.nn.gelu,
+      activation_final: Callable[[jax.Array], jax.Array] | None = None,
+      use_bias: bool = True,
+      w_init: nnx.initializers.Initializer = default_w_init,
+      b_init: nnx.initializers.Initializer = default_b_init,
+      w_init_final: nnx.initializers.Initializer | None = None,
+      b_init_final: nnx.initializers.Initializer | None = None,
+      pre_normalization_factory: Callable[..., nnx.Module] | None = None,
+      rngs: nnx.Rngs,
+  ) -> CnnPatch:
+    """Builds a `CnnPatch` stack of `hidden_layers + 2` convolutions.
+
+    Args:
+      input_size: Number of input channels.
+      output_size: Number of output channels.
+      hidden_size: Number of channels between convolutions.
+      hidden_layers: Number of hidden-to-hidden convolutions.
+      kernel_size: Kernel size of every convolution.
+      dilation: Kernel dilation of every convolution.
+      bc_factory: Returns the boundary condition of a convolution. It is a
+        factory rather than an instance so that each layer owns its
+        `BoundaryCondition` module.
+      activation: Activation applied between convolutions.
+      activation_final: Optional activation applied to the outputs.
+      use_bias: Whether the convolutions add a bias.
+      w_init: Kernel initializer for non-final convolutions.
+      b_init: Bias initializer for non-final convolutions.
+      w_init_final: Optional kernel initializer for the final convolution.
+      b_init_final: Optional bias initializer for the final convolution.
+      pre_normalization_factory: Optional factory called as
+        `factory(input_size, rngs=rngs)` for input pre-normalization.
+      rngs: Random number generators for parameter initialization.
+
+    Returns:
+      The `CnnPatch` stack.
+    """
+    if w_init_final is None:
+      w_init_final = w_init
+    if b_init_final is None:
+      b_init_final = b_init
+    sizes = [input_size] + [hidden_size] * (hidden_layers + 1) + [output_size]
+    num_conv_layers = len(sizes) - 1
+    layers = []
+    for i, (d_in, d_out) in enumerate(itertools.pairwise(sizes)):
+      is_final = i == num_conv_layers - 1
+      layers.append(
+          ConvPatch(
+              input_size=d_in,
+              output_size=d_out,
+              use_bias=use_bias,
+              kernel_size=kernel_size,
+              dilation=dilation,
+              w_init=w_init_final if is_final else w_init,
+              b_init=b_init_final if is_final else b_init,
+              bc=bc_factory(),
+              rngs=rngs,
+          )
+      )
+    if pre_normalization_factory is None:
+      pre_norm = None
+    else:
+      pre_norm = pre_normalization_factory(input_size, rngs=rngs)
+    return cls(
+        conv_layers=tuple(layers),
+        activation=activation,
+        activation_final=activation_final,
+        pre_norm=pre_norm,
+    )
 
 
 class ResizeLonLat(nnx.Module):
