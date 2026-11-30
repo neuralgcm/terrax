@@ -57,6 +57,13 @@ layers_towers_transforms_tutorial.ipynb
 
 ```{toctree}
 :maxdepth: 1
+:caption: Lorenz-96 tutorial series
+
+lorenz96_01_models_and_inference.ipynb
+```
+
+```{toctree}
+:maxdepth: 1
 :caption: Demos
 
 learning_l96_demo.ipynb
