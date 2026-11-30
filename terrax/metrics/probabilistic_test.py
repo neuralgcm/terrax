@@ -170,6 +170,23 @@ class ProbabilisticMetricsTest(parameterized.TestCase):
     expected_crps = expected_skill - 0.5 * expected_spread
     cx.testing.assert_fields_allclose(values['x'], expected_crps, atol=1e-6)
 
+  @parameterized.parameters('auto', 'all_pairs', 'ring_chain')
+  def test_crps_spread_algorithm(self, spread_algorithm):
+    e, d = cx.SizedAxis('ensemble', 4), cx.SizedAxis('d', 3)
+    rng = np.random.default_rng(seed=0)
+    predictions = {'x': cx.field(rng.normal(size=e.shape + d.shape), e, d)}
+    targets = {'x': cx.field(rng.normal(size=d.shape), d)}
+    compute = lambda metric: metric.values_from_mean_statistics(
+        base.compute_unique_statistics_for_all_metrics(
+            {'crps': metric}, predictions, targets
+        )
+    )['x']
+    expected = compute(probabilistic_metrics.CRPS())
+    actual = compute(
+        probabilistic_losses.CRPS(spread_algorithm=spread_algorithm)
+    )
+    cx.testing.assert_fields_allclose(actual, expected, atol=1e-6)
+
   def test_sum_loss_of_crps_with_different_kernels(self):
     """Each term of a `SumLoss` is computed from its own skill and spread."""
     e, d = cx.SizedAxis('ensemble', 4), cx.SizedAxis('d', 3)

@@ -588,11 +588,21 @@ class CRPS(base.PerVariableMetric):
     [1]: Gneiting, T., & Raftery, A. E. (2007). Strictly proper scoring rules,
          prediction, and estimation. Journal of the American statistical
          Association, 102(477), 359-378.
+
+  Attributes:
+    ensemble_dim: Name of the ensemble dimension in predictions.
+    spread_term_weight: Weight of the spread term, 0.5 for the fair CRPS.
+    delta: Smoothing scale of the pseudo-Huber kernel, see above.
+    spread_algorithm: How the spread term is computed, see the ``algorithm``
+      of `EnergySpread`.  All algorithms give the same values; they differ in
+      speed and memory, e.g. ``'ring_chain'`` suits ensembles sharded over
+      devices.
   """
 
   ensemble_dim: str = 'ensemble'
   spread_term_weight: float = 0.5
   delta: float = 0.0
+  spread_algorithm: str = 'auto'
 
   def __post_init__(self):
     _validate_delta(self.delta)
@@ -607,6 +617,7 @@ class CRPS(base.PerVariableMetric):
             ensemble_dim=self.ensemble_dim,
             beta=1.0,
             broadcast_target_nans=True,
+            algorithm=self.spread_algorithm,
             delta=self.delta,
         ),
     }
