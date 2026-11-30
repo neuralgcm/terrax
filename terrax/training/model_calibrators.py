@@ -297,6 +297,17 @@ class LoadModelComponentParams(ModelCalibrator):
   The checkpoint model is materialized on the device mesh of `model` and loaded
   values are placed like the parameters they replace, so the sharding of
   `model` is unchanged.
+
+  Attributes:
+    component_key: '.'-separated path to the target component on `model`.
+    ckpt_path_or_dir: Path or directory of the source checkpoint.
+    ckpt_step: Checkpoint step, only used when `is_training_checkpoint` is True.
+    param_types: Variable types copied from the source checkpoint component.
+    is_training_checkpoint: Whether `ckpt_path_or_dir` is a training checkpoint.
+    load_subset: Whether to update only matching parameter paths rather than
+      requiring identical parameter structures. Defaults to False.
+    source_component_key: Optional '.'-separated path extracting a subcomponent
+      from the loaded checkpoint model before matching against `to_update`.
   """
 
   component_key: str | None
@@ -305,6 +316,7 @@ class LoadModelComponentParams(ModelCalibrator):
   param_types: tuple[Any, ...] = (nnx.Param,)
   is_training_checkpoint: bool = False
   load_subset: bool = False
+  source_component_key: str | None = None
 
   def __call__(
       self,
@@ -324,6 +336,7 @@ class LoadModelComponentParams(ModelCalibrator):
           path=self.ckpt_path_or_dir,
           mesh=model.mesh,
       )
+    component = _get_component(component, self.source_component_key)
 
     key = self.component_key
     to_update = _get_component(model, key)

@@ -823,6 +823,24 @@ class LonLatToSwathInterpolator:
     """Interpolates Field `f` on LonLatGrid onto `(lon_query, lat_query)`."""
     return self._interpolate_field_with_cache(f, lon_query, lat_query, {})
 
+  @overload
+  def __call__(
+      self,
+      inputs: cx.Field,
+      lon_query: cx.Field | None = None,
+      lat_query: cx.Field | None = None,
+  ) -> cx.Field:
+    ...
+
+  @overload
+  def __call__(
+      self,
+      inputs: dict[str, cx.Field],
+      lon_query: cx.Field | None = None,
+      lat_query: cx.Field | None = None,
+  ) -> dict[str, cx.Field]:
+    ...
+
   def __call__(
       self,
       inputs: cx.Field | dict[str, cx.Field],
@@ -984,6 +1002,28 @@ class SwathToLonLatInterpolator:
     return cx.cmap(_splat_to_grid, out_axes=out_template.dims)(
         f_u, lon_u, lat_u, w_u
     ).tag(self.target_grid)
+
+  @overload
+  def __call__(
+      self,
+      inputs: cx.Field,
+      lon_query: cx.Field | None = None,
+      lat_query: cx.Field | None = None,
+      *,
+      weights: cx.Field | None = None,
+  ) -> cx.Field:
+    ...
+
+  @overload
+  def __call__(
+      self,
+      inputs: dict[str, cx.Field],
+      lon_query: cx.Field | None = None,
+      lat_query: cx.Field | None = None,
+      *,
+      weights: cx.Field | None = None,
+  ) -> dict[str, cx.Field]:
+    ...
 
   def __call__(
       self,

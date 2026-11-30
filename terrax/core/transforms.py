@@ -359,6 +359,33 @@ class RavelDims(PytreeFieldTransformABC):
     return ravel_fn(untagged).tag(self.out_dim)
 
 
+@nnx.dataclass
+class OrderAs(PytreeFieldTransformABC):
+  """Reorders axes of each field to match `dims_order`.
+
+  Accepts either `Ellipsis` (`...`) or the string `'...'` (so configurations
+  remain JSON-serializable in Fiddle) as a wildcard for remaining dimensions.
+
+  Args:
+    dims_order: Desired order of dimension names, coordinates, or `'...'` /
+      `...`.
+
+  Examples:
+    >>> import coordax as cx
+    >>> import jax.numpy as jnp
+    >>> from terrax.core import transforms
+    >>> f = cx.field(jnp.zeros((2, 3)), 'x', 'y')
+    >>> transforms.OrderAs(('y', '...'))(f).dims
+    ('y', 'x')
+  """
+
+  dims_order: tuple[str | cx.Coordinate | types.EllipsisType, ...]
+
+  def _transform_field(self, field: cx.Field) -> cx.Field:
+    resolved = tuple(... if d == '...' else d for d in self.dims_order)
+    return field.order_as(*resolved)
+
+
 class SelectKeys(PytreeTransformABC):
   """Selects subset of keys from the ``inputs``.
 
@@ -936,6 +963,8 @@ class ApplyToKeys(TransformABC):
     keys: An arg to ``SelectKeys`` that selects keys to apply the transform to.
     invert: If True, apply the transform to all keys except those in `keys`.
     include_remaining: If ``True``, pass through fields not in `keys` to output.
+    strict: If True, raise if a key in `keys` is missing from `inputs`. If
+      False, missing keys are skipped, and so is `transform` if none is present.
 
   Examples:
     >>> import coordax as cx
@@ -952,13 +981,18 @@ class ApplyToKeys(TransformABC):
   keys: str | Sequence[str] | Callable[[str], bool]
   invert: bool = False
   include_remaining: bool = True
+  strict: bool = True
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    to_transform = SelectKeys(self.keys, self.invert)(inputs)
+    to_transform = SelectKeys(self.keys, self.invert, strict=self.strict)(
+        inputs
+    )
     if self.include_remaining:
       keep_as_is = {k: v for k, v in inputs.items() if k not in to_transform}
     else:
       keep_as_is = {}
+    if not to_transform and not self.strict:
+      return keep_as_is
     return self.transform(to_transform) | keep_as_is
 
 
@@ -1545,11 +1579,17 @@ class InpaintHarmonics(TransformABC):
 
 
 @nnx.dataclass
-class Regrid(PytreeFieldTransformABC):
-  """Applies `regridder` to all fields in `inputs`.
+class Regrid(PytreeTransformABC):
+  """Applies `regridder` to `inputs` (`dict[str, Field]` or `Field`).
+
+  The whole `inputs` is passed to `regridder`, so output keys can differ from
+  input keys, e.g. `LonLatToSwathInterpolator` consumes its `longitude` and
+  `latitude` query fields by default.
 
   Args:
-    regridder: An interpolator object defining the regridding procedure.
+    regridder: Any callable satisfying the `interpolators.BaseRegridder`
+      `Protocol`, including grid-to-grid regridders and patch interpolators
+      such as `LonLatToSwathInterpolator`.
 
   Examples:
     >>> import coordax as cx
@@ -1567,8 +1607,18 @@ class Regrid(PytreeFieldTransformABC):
 
   regridder: interpolators.BaseRegridder
 
-  def _transform_field(self, field: cx.Field) -> cx.Field:
-    return self.regridder(field)
+  @overload
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    ...
+
+  @overload
+  def __call__(self, inputs: cx.Field) -> cx.Field:
+    ...
+
+  def __call__(
+      self, inputs: dict[str, cx.Field] | cx.Field
+  ) -> dict[str, cx.Field] | cx.Field:
+    return self.regridder(inputs)
 
 
 @nnx.dataclass
@@ -2835,7 +2885,25 @@ class SanitizeGradients(TransformABC):
       safe_selected = _sanitize_nans(to_sanitize)
       safe_inputs = {k: safe_selected.get(k, v) for k, v in x.items()}
       safe_out_g = _sanitize_nans(out_g)  # Sanitize gradients.
-      _, vjp_fn = jax.vjp(_apply_transform, s_before, safe_inputs)
+
+      # `_apply_transform` detects updated state by identity, which can differ
+      # between traces: under `nnx.remat`, the forward pass returns unchanged
+      # leaves as is (no update) while the re-trace below returns new tracers.
+      # Restrict the re-traced updates to the leaves updated in the forward
+      # pass, which is the structure of the `state_updates_g` cotangents.
+      def _match_forward(g, update, old):
+        if g is None:
+          return None
+        return old if update is None else update
+
+      def _bwd_apply(s, x_in):
+        out, updates = _apply_transform(s, x_in)
+        is_none = lambda v: v is None
+        return out, jax.tree.map(
+            _match_forward, state_updates_g, updates, s, is_leaf=is_none
+        )
+
+      _, vjp_fn = jax.vjp(_bwd_apply, s_before, safe_inputs)
       s_g, x_g = vjp_fn((safe_out_g, state_updates_g))
       return _sanitize_nans(s_g), _sanitize_nans(x_g)
 

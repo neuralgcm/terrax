@@ -480,3 +480,179 @@ class PointCyclicCovariates(transforms.PytreeTransformABC):
         lon, lat, time_offset, days, seconds
     ).tag(self.axis)
     return {self.output_key: out}
+
+
+def _satellite_terms(sat_zenith: typing.Array) -> typing.Array:
+  """Returns the satellite terms of `SatelliteViewingCovariates`."""
+  valid = jnp.isfinite(sat_zenith)
+  sat_zenith = jnp.where(valid, sat_zenith, 0.0)
+  zenith = jnp.deg2rad(sat_zenith)
+  clipped = jnp.deg2rad(jnp.minimum(jnp.abs(sat_zenith), 89.0))
+  terms = [jnp.cos(zenith), jnp.sin(zenith), 1 / jnp.cos(clipped) - 1]
+  return jnp.where(valid, jnp.stack(terms), jnp.nan)
+
+
+def _solar_terms(
+    sun_zenith: typing.Array, sun_azimuth: typing.Array
+) -> typing.Array:
+  """Returns the solar terms of `SatelliteViewingCovariates`."""
+  valid = jnp.isfinite(sun_zenith) & jnp.isfinite(sun_azimuth)
+  zenith = jnp.deg2rad(jnp.where(valid, sun_zenith, 0.0))
+  azimuth = jnp.deg2rad(jnp.where(valid, sun_azimuth, 0.0))
+  terms = [
+      jnp.cos(zenith),
+      jnp.sin(zenith) * jnp.cos(azimuth),
+      jnp.sin(zenith) * jnp.sin(azimuth),
+  ]
+  return jnp.where(valid, jnp.stack(terms), jnp.nan)
+
+
+@nnx.dataclass
+class SatelliteViewingCovariates(transforms.PytreeTransformABC):
+  """Computes satellite viewing and solar geometry covariates.
+
+  Stacks the following terms along `axis`:
+    - `cos(sat_zenith)`, `sin(sat_zenith)` and the slant path excess
+      `1 / cos(min(|sat_zenith|, 89)) - 1`. The zenith is clipped at 89 degrees
+      because `1 / cos` diverges at 90, which limits the excess to about 56.3;
+    - if `include_solar`, `cos(sun_zenith)`,
+      `sin(sun_zenith) * cos(sun_azimuth)` and
+      `sin(sun_zenith) * sin(sun_azimuth)`.
+
+  Satellite terms are NaN where the satellite zenith is not finite, and solar
+  terms where either solar angle is not finite. Such angles are replaced with 0
+  before the trigonometric functions, so gradients there are 0, not NaN.
+
+  Attributes:
+    satellite_zenith_key: Key in `inputs` providing satellite zenith angles in
+      degrees.
+    solar_zenith_key: Key in `inputs` providing solar zenith angles in degrees.
+    solar_azimuth_key: Key in `inputs` providing solar azimuth angles in
+      degrees.
+    include_solar: Whether to include the solar terms.
+    output_key: Key under which the covariate field is returned.
+    axis: Coordinate (or axis name string) of shape `(6,)` if `include_solar`,
+      else `(3,)`. Defaults to `'viewing_covariates_dim'`.
+  """
+
+  satellite_zenith_key: str = 'satellite_zenith_angle'
+  solar_zenith_key: str = 'solar_zenith_angle'
+  solar_azimuth_key: str = 'solar_azimuth'
+  include_solar: bool = True
+  output_key: str = 'viewing_covariates'
+  axis: cx.Coordinate | str = 'viewing_covariates_dim'
+
+  def __post_init__(self):
+    expected_size = 6 if self.include_solar else 3
+    if isinstance(self.axis, str):
+      self.axis = cx.SizedAxis(self.axis, expected_size)
+    if self.axis.shape != (expected_size,):
+      raise ValueError(
+          f'`axis` must have shape ({expected_size},), got {self.axis.shape=}.'
+      )
+
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    keys = [self.satellite_zenith_key]
+    if self.include_solar:
+      keys += [self.solar_zenith_key, self.solar_azimuth_key]
+    missing = set(keys) - set(inputs)
+    if missing:
+      raise ValueError(f'Inputs are missing required keys {sorted(missing)}.')
+    fields = [inputs[k] for k in keys]
+
+    def _covariates(sat_zenith, *sun_angles):
+      terms = [_satellite_terms(sat_zenith)]
+      if self.include_solar:
+        terms.append(_solar_terms(*sun_angles))
+      return jnp.concatenate(terms)
+
+    out = cx.cmap(_covariates, out_axes=(*fields[0].dims, ...))(*fields)
+    return {self.output_key: out.tag(self.axis)}
+
+
+class SensorEmbeddingLookup(transforms.PytreeTransformABC):
+  """Returns learnable per-sensor embeddings broadcast to an input coordinate.
+
+  The output has the coordinate of `inputs[like]` followed by `embedding_axis`.
+  Rows of the `(sensor_axis, embedding_axis)` embedding table are selected by
+  the `sensor_axis.name` dimension of `inputs[like]`:
+    - with a `cx.LabeledAxis`: rows with matching labels, in the input order;
+    - absent: the mean over all rows if `fallback_to_mean`, else an error;
+    - with any other coordinate: an error.
+
+  Args:
+    sensor_axis: Labeled axis of the sensors in the embedding table.
+    embedding_axis: Embedding coordinate, or its size for an axis named
+      `'sensor_embedding_dim'`.
+    like: Key of the input whose coordinate the embeddings are broadcast to.
+    feature_name: Key under which the embeddings are returned.
+    param_type: Variable type that holds the embedding table.
+    initializer: Initializer of the embedding table.
+    fallback_to_mean: Whether to return the mean embedding for inputs without
+      a sensor dimension, e.g. queries not tied to a sensor.
+    rngs: Random number generators for initialization.
+  """
+
+  def __init__(
+      self,
+      sensor_axis: cx.LabeledAxis,
+      embedding_axis: cx.Coordinate | int,
+      *,
+      like: str,
+      feature_name: str = 'sensor_embedding',
+      param_type: type[nnx.Variable] = nnx.Param,
+      initializer: nnx.Initializer = nnx.initializers.normal(stddev=0.02),
+      fallback_to_mean: bool = False,
+      rngs: nnx.Rngs,
+  ):
+    if not isinstance(sensor_axis, cx.LabeledAxis):
+      raise ValueError(
+          f'`sensor_axis` must be a cx.LabeledAxis, got {sensor_axis=}.'
+      )
+    if isinstance(embedding_axis, int):
+      embedding_axis = cx.SizedAxis('sensor_embedding_dim', embedding_axis)
+    if embedding_axis.ndim != 1 or embedding_axis.dims[0] is None:
+      raise ValueError(
+          'embedding_axis must be a named 1D coordinate or int, got'
+          f' {embedding_axis=}.'
+      )
+    self.sensor_axis = sensor_axis
+    self.embedding_axis = embedding_axis
+    self.like = like
+    self.feature_name = feature_name
+    self.fallback_to_mean = fallback_to_mean
+    init_val = initializer(
+        rngs.params(), sensor_axis.shape + embedding_axis.shape
+    )
+    # Raw array: Fields break tree reductions (optax.clip_by_global_norm).
+    self.embeddings = param_type(init_val)
+
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    ref = inputs[self.like]
+    table = cx.field(
+        self.embeddings.get_value(), self.sensor_axis, self.embedding_axis
+    )
+    sensor_dim = self.sensor_axis.name
+    if sensor_dim in ref.dims:
+      ref_axis = ref.axes.get(sensor_dim)
+      if not isinstance(ref_axis, cx.LabeledAxis):
+        raise ValueError(
+            f'Input {self.like!r} must have a cx.LabeledAxis for sensor'
+            f' dimension {sensor_dim!r}, got {ref_axis=}.'
+        )
+      # Retag with `ref_axis`: `sel` keeps the table's tick dtype, and
+      # `LabeledAxis` equality (checked by `broadcast_like`) compares dtypes.
+      selected = (
+          table.sel({self.sensor_axis: ref_axis})
+          .untag(sensor_dim)
+          .tag(ref_axis)
+      )
+    elif self.fallback_to_mean:
+      selected = cx.cmap(jnp.mean)(table.untag(self.sensor_axis))
+    else:
+      raise ValueError(
+          f'Input {self.like!r} with {ref.coordinate=} is missing sensor axis'
+          f' {sensor_dim!r} and fallback_to_mean=False.'
+      )
+    target_coord = cx.coords.compose(ref.coordinate, self.embedding_axis)
+    return {self.feature_name: selected.broadcast_like(target_coord)}

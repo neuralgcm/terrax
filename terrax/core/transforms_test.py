@@ -22,6 +22,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import chex
 import coordax as cx
+import fiddle as fdl
+from fiddle.experimental import serialization
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -788,6 +790,22 @@ class TransformsTest(parameterized.TestCase):
       cx.testing.assert_fields_allclose(out2['b'], inputs['b'])
       cx.testing.assert_fields_allclose(out2['c'], inputs['c'])
 
+  def test_order_as(self):
+    x, y, z = cx.SizedAxis('x', 2), cx.SizedAxis('y', 3), cx.SizedAxis('z', 4)
+    f = cx.field(np.zeros((2, 3, 4)), x, y, z)
+    for dims_order in [('z', ...), ('z', '...'), (z, '...')]:
+      with self.subTest(str(dims_order)):
+        actual = transforms.OrderAs(dims_order)({'f': f})['f']
+        cx.testing.assert_fields_equal(actual, f.order_as(z, ...))
+
+  def test_order_as_serializes_ellipsis_string(self):
+    z = cx.SizedAxis('z', 4)
+    z_cfg = fdl.Config(cx.SizedAxis, 'z', 4)
+    cfg = fdl.Config(transforms.OrderAs, ('...', z_cfg))
+    order_as = fdl.build(serialization.load_json(serialization.dump_json(cfg)))
+    f = cx.field(np.zeros((4, 2)), z, 'x')
+    self.assertEqual(order_as(f).dims, ('x', 'z'))
+
   def test_apply_to_keys(self):
     x = cx.SizedAxis('x', 3)
     inputs = {
@@ -804,6 +822,21 @@ class TransformsTest(parameterized.TestCase):
         'b': inputs['b'],
     }
     chex.assert_trees_all_close(actual, expected)
+
+  def test_apply_to_keys_non_strict(self):
+    x = cx.SizedAxis('x', 2)
+    a = cx.field(np.array([1.0, 2.0]), x)
+    scale_b = transforms.ApplyToKeys(
+        transforms.ScaleFields(cx.field(2.0)), 'b', strict=False
+    )
+    actual = scale_b({'a': a, 'b': a})
+    chex.assert_trees_all_close(actual, {'a': a, 'b': 2.0 * a})
+    chex.assert_trees_all_close(scale_b({'a': a}), {'a': a})
+    # Without selected keys the transform is skipped, not called on `{}`.
+    broadcast_b = transforms.ApplyToKeys(
+        transforms.Broadcast(), 'b', strict=False
+    )
+    chex.assert_trees_all_close(broadcast_b({'a': a}), {'a': a})
 
   def test_apply_with_filter(self):
     x = cx.SizedAxis('x', 3)
@@ -923,6 +956,30 @@ class TransformsTest(parameterized.TestCase):
     expected = {'u': cx.field(np.ones(target_grid.shape), target_grid)}
     actual = transform(inputs)
     chex.assert_trees_all_close(actual, expected)
+
+  def test_regrid_supports_lon_lat_to_swath_interpolator_on_dicts(self):
+    grid = coordinates.LonLatGrid.T21()
+    patch = coordinates.SwathPatch(
+        scanlines=3, fov=4, max_scan_angle=30.0, satellite_altitude_km=833.0
+    )
+    lons = grid.fields['longitude'].broadcast_like(grid)
+    lon_q = cx.field(
+        np.broadcast_to(np.linspace(10.0, 40.0, 4, dtype=np.float32), (3, 4)),
+        patch,
+    )
+    lat_q = cx.field(
+        np.broadcast_to(
+            np.linspace(-15.0, 15.0, 3, dtype=np.float32)[:, None], (3, 4)
+        ),
+        patch,
+    )
+    regrid_tx = transforms.Regrid(
+        interpolators.LonLatToSwathInterpolator(method='bilinear')
+    )
+    out = regrid_tx({'u': lons, 'longitude': lon_q, 'latitude': lat_q})
+    self.assertEqual(list(out.keys()), ['u'])
+    self.assertEqual(out['u'].coordinate, patch)
+    np.testing.assert_allclose(out['u'].data, lon_q.data, atol=1e-4)
 
   @parameterized.named_parameters(
       dict(testcase_name='scale_10', scale=10.0, atol_identity=1e-1),
@@ -2438,6 +2495,28 @@ def mean_squared_a_err(transform, inputs, targets):
   return jnp.nanmean(a_squared_errors.data) + post_param_sum - init_param_sum
 
 
+class RematScaleBias(transforms.TransformABC):
+  """Scale-and-bias transform that rematerializes its state with `nnx.remat`."""
+
+  def __init__(self):
+    self.scale = nnx.Param(jnp.array(2.0))
+    self.bias = nnx.Param(jnp.array(0.5))
+
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    def scale_and_bias(module, x):
+      return x * module.scale.get_value() + module.bias.get_value()
+
+    remat_fn = nnx.remat(cx.cpmap(scale_and_bias, vmap=nnx.vmap))
+    return {'a': remat_fn(self, inputs['a'])}
+
+
+def masked_mean_square(transform, inputs):
+  """Mean of the squared outputs over the entries that are not NaN."""
+  out = transform(inputs)['a'].data
+  valid = ~jnp.isnan(out)
+  return jnp.sum(jnp.where(valid, out**2, 0.0)) / jnp.sum(valid)
+
+
 class SanitizedNanGradTransformTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
@@ -2682,6 +2761,33 @@ class SanitizedNanGradTransformTest(parameterized.TestCase):
     np.testing.assert_allclose(
         in_grads_san['a'].data[1:], in_grads_ref['a'].data[1:]
     )
+
+  def test_remat_transform(self):
+    """Verifies gradients of a transform that rematerializes its state."""
+    inputs = {'a': cx.field(np.array([np.nan, 1.0, 2.0], np.float32), 'x')}
+    valid_inputs = {'a': cx.field(np.array([1.0, 2.0], np.float32), 'x')}
+    grad_fn = nnx.value_and_grad(masked_mean_square)
+    loss_ref, grads_ref = grad_fn(RematScaleBias(), valid_inputs)
+    sanitized = transforms.SanitizeGradients(RematScaleBias())
+    loss, grads = grad_fn(sanitized, inputs)
+    np.testing.assert_allclose(loss, loss_ref, rtol=1e-6)
+    chex.assert_trees_all_close(grads['transform'], grads_ref)
+
+  def test_remat_transform_under_vmap(self):
+    """Verifies gradients of a rematerializing transform under `nnx.vmap`."""
+    data = np.array([[1.0, np.nan, 2.0], [np.nan, 2.0, 3.0]], np.float32)
+    valid_data = np.array([[1.0, 2.0], [2.0, 3.0]], np.float32)
+
+    def loss_fn(transform, batch):
+      per_example = nnx.vmap(masked_mean_square, in_axes=(None, 0))
+      return jnp.mean(per_example(transform, {'a': cx.field(batch, None, 'x')}))
+
+    grad_fn = nnx.value_and_grad(loss_fn)
+    loss_ref, grads_ref = grad_fn(RematScaleBias(), valid_data)
+    sanitized = transforms.SanitizeGradients(RematScaleBias())
+    loss, grads = grad_fn(sanitized, data)
+    np.testing.assert_allclose(loss, loss_ref, rtol=1e-6)
+    chex.assert_trees_all_close(grads['transform'], grads_ref)
 
 
 class NestedTransformTest(parameterized.TestCase):

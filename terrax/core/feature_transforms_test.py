@@ -20,6 +20,7 @@ import chex
 import coordax as cx
 from flax import nnx
 import jax
+import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 from terrax.core import coordinates
@@ -414,6 +415,159 @@ class FeatureTransformsTest(parameterized.TestCase):
         feature_transforms.PointCyclicCovariates(
             num_harmonics=0, include_latitude=False
         )
+
+  def test_satellite_viewing_covariates(self):
+    x = cx.SizedAxis('x', 5)
+    # Points: nadir; 60 degrees; 90 degrees (slant excess clipped at 89); NaN
+    # satellite zenith; negative satellite zenith with NaN solar zenith.
+    sat_zenith = cx.field(
+        np.array([0.0, 60.0, 90.0, np.nan, -60.0], np.float32), x
+    )
+    inputs = {
+        'satellite_zenith_angle': sat_zenith,
+        'solar_zenith_angle': cx.field(
+            np.array([90.0, 60.0, 0.0, 60.0, np.nan], np.float32), x
+        ),
+        'solar_azimuth': cx.field(
+            np.array([0.0, 90.0, 0.0, 180.0, 0.0], np.float32), x
+        ),
+    }
+    sin60 = np.sin(np.deg2rad(60))
+    max_excess = 1 / np.cos(np.deg2rad(89)) - 1  # About 56.3.
+    nan = np.nan
+    # Satellite cos, sin and slant excess, then solar cos(zenith),
+    # sin(zenith) * cos(azimuth) and sin(zenith) * sin(azimuth).
+    expected = np.array([
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [0.5, sin60, 1.0, 0.5, 0.0, sin60],
+        [0.0, 1.0, max_excess, 1.0, 0.0, 0.0],
+        [nan, nan, nan, 0.5, -sin60, 0.0],
+        [0.5, -sin60, 1.0, nan, nan, nan],
+    ])
+
+    with self.subTest('with_solar'):
+      transform = feature_transforms.SatelliteViewingCovariates()
+      self._test_feature_module(transform, inputs)
+      axis = cx.SizedAxis('viewing_covariates_dim', 6)
+      cx.testing.assert_fields_allclose(
+          transform(inputs)['viewing_covariates'], cx.field(expected, x, axis)
+      )
+
+    with self.subTest('without_solar'):
+      transform = feature_transforms.SatelliteViewingCovariates(
+          include_solar=False
+      )
+      out = transform({'satellite_zenith_angle': sat_zenith})
+      axis = cx.SizedAxis('viewing_covariates_dim', 3)
+      cx.testing.assert_fields_allclose(
+          out['viewing_covariates'], cx.field(expected[:, :3], x, axis)
+      )
+
+    with self.subTest('finite_gradients_at_nan_angles'):
+      transform = feature_transforms.SatelliteViewingCovariates()
+
+      def loss(angles):
+        return jnp.nansum(transform(angles)['viewing_covariates'].data)
+
+      for grad in jax.grad(loss)(inputs).values():
+        self.assertTrue(np.all(np.isfinite(grad.data)))
+
+    with self.subTest('missing_solar_keys_raises'):
+      transform = feature_transforms.SatelliteViewingCovariates()
+      with self.assertRaisesRegex(ValueError, 'missing required keys'):
+        transform({'satellite_zenith_angle': sat_zenith})
+
+  def test_sensor_embedding_lookup_selects_by_label(self):
+    sensor = cx.LabeledAxis('sensor', np.array([224, 225, 226], np.int64))
+    lookup = feature_transforms.SensorEmbeddingLookup(
+        sensor, 4, like='longitude', rngs=nnx.Rngs(0)
+    )
+    table = np.asarray(lookup.embeddings.get_value())
+    x = cx.SizedAxis('x', 2)
+    embedding = cx.SizedAxis('sensor_embedding_dim', 4)
+
+    with self.subTest('all_sensors'):
+      coord = cx.coords.compose(x, sensor)
+      inputs = {'longitude': cx.field(np.zeros(coord.shape), coord)}
+      self._test_feature_module(lookup, inputs)
+      expected = cx.field(table, sensor, embedding).broadcast_like(
+          cx.coords.compose(coord, embedding)
+      )
+      cx.testing.assert_fields_allclose(
+          lookup(inputs)['sensor_embedding'], expected
+      )
+
+    with self.subTest('reordered_subset_with_int32_labels'):
+      subset = cx.LabeledAxis('sensor', np.array([226, 224], np.int32))
+      coord = cx.coords.compose(x, subset)
+      inputs = {'longitude': cx.field(np.zeros(coord.shape), coord)}
+      expected = cx.field(table[[2, 0]], subset, embedding).broadcast_like(
+          cx.coords.compose(coord, embedding)
+      )
+      cx.testing.assert_fields_allclose(
+          lookup(inputs)['sensor_embedding'], expected
+      )
+
+  def test_sensor_embedding_lookup_fallback_to_mean(self):
+    sensor = cx.LabeledAxis('sensor', np.array([224, 225, 226]))
+    lookup = feature_transforms.SensorEmbeddingLookup(
+        sensor, 4, like='longitude', fallback_to_mean=True, rngs=nnx.Rngs(0)
+    )
+    table = np.asarray(lookup.embeddings.get_value())
+    x = cx.SizedAxis('x', 2)
+    embedding = cx.SizedAxis('sensor_embedding_dim', 4)
+    inputs = {'longitude': cx.field(np.zeros(x.shape), x)}
+    expected = cx.field(table.mean(axis=0), embedding).broadcast_like(
+        cx.coords.compose(x, embedding)
+    )
+    cx.testing.assert_fields_allclose(
+        lookup(inputs)['sensor_embedding'], expected
+    )
+
+  def test_sensor_embedding_lookup_raises(self):
+    sensor = cx.LabeledAxis('sensor', np.array([224, 225, 226]))
+    lookup = feature_transforms.SensorEmbeddingLookup(
+        sensor, 4, like='longitude', rngs=nnx.Rngs(0)
+    )
+    x = cx.SizedAxis('x', 2)
+
+    with self.subTest('missing_sensor_axis'):
+      with self.assertRaisesRegex(ValueError, 'missing sensor axis'):
+        lookup({'longitude': cx.field(np.zeros(x.shape), x)})
+
+    with self.subTest('unlabeled_sensor_axis'):
+      coord = cx.coords.compose(x, cx.SizedAxis('sensor', 3))
+      with self.assertRaisesRegex(ValueError, 'must have a cx.LabeledAxis'):
+        lookup({'longitude': cx.field(np.zeros(coord.shape), coord)})
+
+    with self.subTest('unlabeled_table_axis'):
+      with self.assertRaisesRegex(ValueError, 'must be a cx.LabeledAxis'):
+        feature_transforms.SensorEmbeddingLookup(
+            cx.SizedAxis('sensor', 3), 4, like='longitude', rngs=nnx.Rngs(0)
+        )
+
+  def test_sensor_embedding_lookup_gradients(self):
+    sensor = cx.LabeledAxis('sensor', np.array([224, 225, 226]))
+    lookup = feature_transforms.SensorEmbeddingLookup(
+        sensor, 4, like='longitude', rngs=nnx.Rngs(0)
+    )
+    x = cx.SizedAxis('x', 2)
+    subset = cx.LabeledAxis('sensor', np.array([226, 224]))
+    coord = cx.coords.compose(x, subset)
+    inputs = {'longitude': cx.field(np.zeros(coord.shape), coord)}
+
+    def loss(module, features):
+      return jnp.sum(module(features)['sensor_embedding'].data)
+
+    grads = nnx.grad(loss)(lookup, inputs)
+    # Each selected row is broadcast to `x.size` points; sensor 225 is unused.
+    expected = np.zeros((3, 4))
+    expected[[0, 2]] = x.size
+    np.testing.assert_allclose(grads.embeddings.get_value(), expected)
+    # Storing a raw array keeps scalar tree reductions, as used by
+    # `optax.clip_by_global_norm`, working.
+    grad_sums = jax.tree.map(jnp.sum, grads)
+    np.testing.assert_allclose(grad_sums.embeddings.get_value(), expected.sum())
 
 
 if __name__ == '__main__':
