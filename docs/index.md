@@ -63,6 +63,7 @@ lorenz96_01_models_and_inference.ipynb
 lorenz96_02_training.ipynb
 lorenz96_03_evaluation.ipynb
 lorenz96_04_observation_operator.ipynb
+lorenz96_05_correlation_aware_scores.ipynb
 ```
 
 ```{toctree}
