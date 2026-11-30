@@ -876,10 +876,10 @@ class RolloutTrainer:
   evaluate_on_restore: bool = False
 
   def __post_init__(self):
-    if self.data_loader.parallelism_mesh is None:
+    if self.use_data_loading_callback and self.spmd_mesh is None:
       raise ValueError(
-          'RolloutTrainer requires {data_loader.training_mesh=} to be'
-          ' specified.'
+          'use_data_loading_callback=True requires'
+          ' data_loader.parallelism_mesh with an spmd_mesh.'
       )
     if self.include_initial_loss and self.use_data_loading_callback:
       raise NotImplementedError(
@@ -991,22 +991,26 @@ class RolloutTrainer:
 
   @property
   def training_mesh(self) -> parallelism.Mesh:
-    assert isinstance(self.data_loader.parallelism_mesh, parallelism.Mesh)
+    if self.data_loader.parallelism_mesh is None:
+      return parallelism.Mesh()
     return self.data_loader.parallelism_mesh
 
   @property
-  def spmd_mesh(self) -> jax.sharding.Mesh:
-    assert self.training_mesh.spmd_mesh is not None
+  def spmd_mesh(self) -> jax.sharding.Mesh | None:
     return self.training_mesh.spmd_mesh
 
   @functools.cached_property
   def degree_of_model_parallelism(self) -> int:
     """Product of mesh dimensions excluding 'batch'."""
+    if self.spmd_mesh is None:
+      return 1
     return math.prod(v for k, v in self.spmd_mesh.shape.items() if k != 'batch')
 
   @functools.cached_property
   def spatial_parallelism(self) -> int:
     """Product of spatial mesh dimensions ('z', 'x', 'y')."""
+    if self.spmd_mesh is None:
+      return 1
     return math.prod(
         self.spmd_mesh.shape[k] for k in 'zxy' if k in self.spmd_mesh.shape
     )

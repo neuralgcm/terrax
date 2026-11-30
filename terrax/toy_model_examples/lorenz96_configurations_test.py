@@ -214,6 +214,21 @@ class Lorenz96ConfigurationsTest(parameterized.TestCase):
         build(k, noise_fields=())
 
   def test_checkpoint_registry_round_trip(self):
+    expected_names = (
+        'parameterized_crps',
+        'parameterized_crps_y',
+        'parameterized_crps_y_waves',
+    )
+    self.assertContainsSubset(expected_names, configs.checkpoint_names())
+    for name in expected_names:
+      self.assertEqual(
+          configs.PRETRAINED_CHECKPOINTS[name],
+          f'gs://neuralgcm/tutorials_data/lorenz96/checkpoints/{name}',
+      )
+      self.assertEqual(
+          configs.LOCAL_CHECKPOINTS[name],
+          os.path.join(configs.LOCAL_CHECKPOINT_DIR, name),
+      )
     path = os.path.join(self.create_tempdir().full_path, 'ckpt')
     model = api.Model.from_fiddle_config(
         configs.parameterized_model.as_buildable(k_size=12, hidden_size=8)
@@ -227,6 +242,39 @@ class Lorenz96ConfigurationsTest(parameterized.TestCase):
     jax.tree.map(np.testing.assert_array_equal, expected, actual)
     with self.assertRaisesRegex(KeyError, 'Unknown checkpoint'):
       configs.checkpoint_path('missing')
+
+  def test_checkpoint_path_prefers_pretrained_with_local_fallback(self):
+    root = self.create_tempdir().full_path
+    existing_pretrained = os.path.join(root, 'remote_present')
+    os.makedirs(existing_pretrained)
+    missing_pretrained = os.path.join(root, 'remote_missing')
+    local_path = os.path.join(root, 'local_ckpt')
+
+    with (
+        absltest.mock.patch.dict(
+            configs.PRETRAINED_CHECKPOINTS,
+            {
+                'present': existing_pretrained,
+                'missing': missing_pretrained,
+                'remote_only': missing_pretrained,
+            },
+            clear=True,
+        ),
+        absltest.mock.patch.dict(
+            configs.LOCAL_CHECKPOINTS,
+            {'present': local_path, 'missing': local_path},
+            clear=True,
+        ),
+    ):
+      self.assertEqual(configs.checkpoint_path('present'), existing_pretrained)
+      self.assertEqual(configs.checkpoint_path('missing'), local_path)
+      self.assertEqual(
+          configs.checkpoint_path('remote_only'), missing_pretrained
+      )
+      with absltest.mock.patch.object(
+          configs.epath, 'Path', side_effect=OSError('network unavailable')
+      ):
+        self.assertEqual(configs.checkpoint_path('present'), local_path)
 
 
 if __name__ == '__main__':

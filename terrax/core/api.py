@@ -111,9 +111,11 @@ class Model(nnx.Module, abc.ABC):
   def to_vectorized(
       self,
       vectorization_specs: dict[nnx.filterlib.Filter, cx.Coordinate],
+      *,
+      clone_all: bool = False,
   ) -> VectorizedModel:
     return VectorizedModel.from_model_with_vectorization(
-        self, vectorization_specs
+        self, vectorization_specs, clone_all=clone_all
     )
 
   @property
@@ -292,8 +294,21 @@ class VectorizedModel(Model):
       cls,
       model: Model | VectorizedModel,
       vectorization_specs: dict[nnx.filterlib.Filter, cx.Coordinate],
+      *,
+      clone_all: bool = False,
   ) -> VectorizedModel:
-    """Returns a vectorized model with the given vectorization specs."""
+    """Returns a vectorized model with the given vectorization specs.
+
+    Args:
+      model: Model or VectorizedModel to vectorize.
+      vectorization_specs: Mapping from NNX filters to vectorization axes.
+      clone_all: If True, clone the entire model before vectorizing so
+        non-vectorized variables and containers are not aliased with `model`.
+        If False (default), only vectorized variables are cloned.
+
+    Returns:
+      A `VectorizedModel` wrapping the vectorized model.
+    """
     if isinstance(model, VectorizedModel):
       v_axes = model.vector_axes
       v_axes = module_utils.merge_vectorized_axes(vectorization_specs, v_axes)
@@ -306,12 +321,15 @@ class VectorizedModel(Model):
           f'Model type must be Model or VectorizedModel, got: {type(model)}'
       )
 
-    vectorized_filters = tuple(k for k, v in v_axes.items() if v.ndim)
-    graph_def, state_to_clone, state_to_merge = nnx.split(
-        model_to_vectorize, vectorized_filters, ...
-    )
-    state_to_clone = nnx.clone(state_to_clone)
-    vectorized_model = nnx.merge(graph_def, state_to_clone, state_to_merge)
+    if clone_all:
+      vectorized_model = nnx.clone(model_to_vectorize)
+    else:
+      vectorized_filters = tuple(k for k, v in v_axes.items() if v.ndim)
+      graph_def, state_to_clone, state_to_merge = nnx.split(
+          model_to_vectorize, vectorized_filters, ...
+      )
+      state_to_clone = nnx.clone(state_to_clone)
+      vectorized_model = nnx.merge(graph_def, state_to_clone, state_to_merge)
     module_utils.vectorize_module(vectorized_model, vectorization_specs)
     vectorized = VectorizedModel(vectorized_model, mesh=model_to_vectorize.mesh)
     object.__setattr__(vectorized, '_vector_axes', list(v_axes.items()))
@@ -349,10 +367,12 @@ class VectorizedModel(Model):
   def to_vectorized(
       self,
       vectorization_specs: dict[nnx.filterlib.Filter, cx.Coordinate],
+      *,
+      clone_all: bool = False,
   ) -> VectorizedModel:
     """Returns a vectorized model with additional vectorization specs."""
     return VectorizedModel.from_model_with_vectorization(
-        self, vectorization_specs
+        self, vectorization_specs, clone_all=clone_all
     )
 
   def _vec_coord_for_filter(

@@ -30,8 +30,10 @@ from collections.abc import Sequence
 import copy
 import functools
 import os
+from typing import TypedDict
 
 import coordax as cx
+from etils import epath
 import fiddle as fdl
 from fiddle.experimental import auto_config
 from flax import nnx
@@ -64,6 +66,7 @@ NOISE_PRESETS: dict[str, dict[str, float]] = {
     'spatiotemporal': dict(correlation_steps=4.0, correlation_length=2.0),
 }
 
+
 # Noise fields of `pointwise_y_observation_operator`: arguments of
 # `lorenz96.CorrelatedNoise` for noise that is correlated along `j`. The waves
 # of `y` are about 5 and 2.5 points long (harmonics 2 and 4 of a ring of
@@ -72,7 +75,14 @@ NOISE_PRESETS: dict[str, dict[str, float]] = {
 # default two-scale system, see the tutorial on correlation-aware scores; they
 # cannot be trained with a loss that scores one lead time at a time. Spatial
 # scales are deliberately only in the ballpark, training is meant to find them.
-NOISE_FIELD_PRESETS: dict[str, dict[str, float]] = {
+class _NoiseFieldPreset(TypedDict, total=False):
+  correlation_steps: float
+  correlation_length: float
+  wavelength: float
+  drift: float
+
+
+NOISE_FIELD_PRESETS: dict[str, _NoiseFieldPreset] = {
     'smooth': dict(correlation_length=1.5),
     'long_waves': dict(
         correlation_length=1.5, wavelength=7.0, correlation_steps=1.6, drift=1.8
@@ -488,15 +498,29 @@ def with_y_operator(
   return config
 
 
-# Checkpoints saved by the tutorials to a local directory.
+# Checkpoints hosted on a public GCS bucket and local fallbacks saved by the
+# tutorials.
+PRETRAINED_CHECKPOINT_DIR = 'gs://neuralgcm/tutorials_data/lorenz96/checkpoints'
 LOCAL_CHECKPOINT_DIR = '/tmp/terrax_lorenz96'
-LOCAL_CHECKPOINTS: dict[str, str] = {
-    'parameterized_crps': os.path.join(
-        LOCAL_CHECKPOINT_DIR, 'parameterized_crps'
-    ),
+_CHECKPOINT_NAMES = (
+    'parameterized_crps',
+    'parameterized_crps_y',
+    'parameterized_crps_y_waves',
+)
+PRETRAINED_CHECKPOINTS: dict[str, str] = {
+    name: f'{PRETRAINED_CHECKPOINT_DIR}/{name}' for name in _CHECKPOINT_NAMES
 }
-# TODO(dkochkov): Populate with checkpoints hosted on a public GCS bucket.
-PRETRAINED_CHECKPOINTS: dict[str, str] = {}
+LOCAL_CHECKPOINTS: dict[str, str] = {
+    name: os.path.join(LOCAL_CHECKPOINT_DIR, name) for name in _CHECKPOINT_NAMES
+}
+
+
+def _path_exists(path: str) -> bool:
+  """Returns whether `path` exists, or False if the backend is unavailable."""
+  try:
+    return epath.Path(path).exists()
+  except (OSError, ImportError, NotImplementedError):
+    return False
 
 
 def checkpoint_names() -> list[str]:
@@ -506,10 +530,15 @@ def checkpoint_names() -> list[str]:
 
 def checkpoint_path(name: str) -> str:
   """Returns the path of a registered checkpoint."""
-  paths = PRETRAINED_CHECKPOINTS | LOCAL_CHECKPOINTS
-  if name not in paths:
-    raise KeyError(f'Unknown checkpoint {name!r}, choose from {sorted(paths)}')
-  return paths[name]
+  if name not in PRETRAINED_CHECKPOINTS and name not in LOCAL_CHECKPOINTS:
+    available = checkpoint_names()
+    raise KeyError(f'Unknown checkpoint {name!r}, choose from {available}')
+  pretrained = PRETRAINED_CHECKPOINTS.get(name)
+  if pretrained is not None and (
+      name not in LOCAL_CHECKPOINTS or _path_exists(pretrained)
+  ):
+    return pretrained
+  return LOCAL_CHECKPOINTS[name]
 
 
 def load_checkpoint(name: str) -> api.Model:

@@ -263,6 +263,58 @@ class ModelApiTest(parameterized.TestCase):
         cx.coords.compose(self.ensemble_axis, self.x),
     )
 
+  def test_to_vectorized_clone_all(self):
+    """Tests that clone_all isolates non-vectorized state and containers."""
+    with self.subTest('clone_all_false_shares_non_vectorized_vars'):
+      model = construct_mock_model()
+      v_model = model.to_vectorized({typing.Prognostic: self.batch_axis})
+      self.assertIs(
+          v_model.vectorized_model.steady_increment, model.steady_increment
+      )
+      self.assertIs(
+          v_model.vectorized_model.random_increment.core,
+          model.random_increment.core,
+      )
+      self.assertIsNot(
+          v_model.vectorized_model.prognostics, model.prognostics
+      )
+
+    with self.subTest('clone_all_true_isolates_vars_and_samplers'):
+      model = construct_mock_model()
+      v_model = model.to_vectorized(
+          {typing.Prognostic: self.batch_axis}, clone_all=True
+      )
+      self.assertIsNot(
+          v_model.vectorized_model.steady_increment, model.steady_increment
+      )
+      self.assertIsNot(
+          v_model.vectorized_model.random_increment.core,
+          model.random_increment.core,
+      )
+      self.assertIsNot(
+          v_model.vectorized_model.random_increment.samplers,
+          model.random_increment.samplers,
+      )
+      # Mutating samplers in place on vectorized model leaves original intact.
+      tape = cx.field(
+          jnp.zeros((2, 3)), cx.SizedAxis('tape_idx', 2), self.x
+      )
+      orig_sampler = model.random_increment.samplers['normal']
+      v_model.vectorized_model.random_increment.samplers['normal'] = (
+          random_processes.TapeSampler(orig_sampler, tape)
+      )
+      self.assertIs(model.random_increment.samplers['normal'], orig_sampler)
+
+    with self.subTest('nested_to_vectorized_forwards_clone_all'):
+      model = construct_mock_model()
+      v1 = model.to_vectorized({typing.Prognostic: self.batch_axis})
+      v2 = v1.to_vectorized(
+          {typing.Randomness: self.ensemble_axis}, clone_all=True
+      )
+      self.assertIsNot(
+          v2.vectorized_model.steady_increment, model.steady_increment
+      )
+
   def test_raises_on_pytree_state_change(self):
     """Tests that ensure_unchanged_state_structure raise."""
     with self.subTest('assimilate_with_batched_input'):

@@ -1183,6 +1183,86 @@ class ProcessSamplerInjectionTest(parameterized.TestCase):
     with self.subTest('log_prob_verification'):
       self.assertTrue(jnp.isfinite(log_prob.data))
 
+  def test_variable_tagging_on_processes_and_samplers(self):
+    """Verifies optional `tag` propagates to Randomness and tape variables."""
+    coord = cx.SizedAxis('x', 3)
+    ylm_map = spherical_harmonics.FixedYlmMapping(
+        coordinates.LonLatGrid.T21(), coordinates.SphericalHarmonicGrid.T21()
+    )
+    sim_units = units.DEFAULT_UNITS
+    rng = nnx.Rngs(0)
+
+    untagged = random_processes.NormalUncorrelated.construct(coord, rngs=rng)
+    self.assertIsNone(untagged.tag)
+    self.assertFalse(untagged.core.has_metadata('tag'))
+    self.assertEmpty(nnx.state(untagged, nnx.WithTag('dyn')))
+
+    processes = {
+        'uniform': random_processes.UniformUncorrelated.construct(
+            coord, rngs=rng, tag='dyn'
+        ),
+        'normal': random_processes.NormalUncorrelated.construct(
+            coord, rngs=rng, tag='dyn'
+        ),
+        'grf': random_processes.GaussianRandomField.construct(
+            ylm_map=ylm_map,
+            dt=1.0,
+            sim_units=sim_units,
+            correlation_time=1.0,
+            correlation_length=1.0,
+            variance=1.0,
+            rngs=rng,
+            tag='dyn',
+        ),
+        'vgrf': (
+            random_processes.VectorizedGaussianRandomField.with_range_of_scales(
+                ylm_map=ylm_map,
+                dt=1.0,
+                sim_units=sim_units,
+                n_fields=2,
+                rngs=rng,
+                tag='dyn',
+            )
+        ),
+    }
+    for name, process in processes.items():
+      with self.subTest(process=name):
+        self.assertEqual(process.tag, 'dyn')
+        tagged = nnx.state(process, nnx.WithTag('dyn'))
+        self.assertEqual(set(tagged.keys()), {'state_rng', 'rng_step', 'core'})
+        self.assertEmpty(nnx.state(process, nnx.WithTag('other')))
+
+    with self.subTest('tape_and_recording_samplers'):
+      base_sampler = random_processes.DistributionSampler(
+          random_processes.NormalDistribution(), coord
+      )
+      tape_axis = cx.SizedAxis('tape_idx', 2)
+      tape = cx.field(jnp.zeros((2, 3)), tape_axis, coord)
+
+      untagged_tape = random_processes.TapeSampler(base_sampler, tape)
+      self.assertIsNone(untagged_tape.tag)
+      self.assertFalse(untagged_tape.tape.has_metadata('tag'))
+      self.assertFalse(untagged_tape.tape_position.has_metadata('tag'))
+
+      tagged_tape = random_processes.TapeSampler(
+          base_sampler, tape, tag='obs_op'
+      )
+      self.assertEqual(tagged_tape.tag, 'obs_op')
+      self.assertEqual(
+          set(nnx.state(tagged_tape, nnx.WithTag('obs_op')).keys()),
+          {'tape', 'tape_position'},
+      )
+      self.assertEmpty(nnx.state(tagged_tape, nnx.WithTag('dyn')))
+
+      tagged_rec = random_processes.RecordingSampler.with_fixed_tape_length(
+          base_sampler, max_steps=2, tag='obs_op'
+      )
+      self.assertEqual(tagged_rec.tag, 'obs_op')
+      self.assertEqual(
+          set(nnx.state(tagged_rec, nnx.WithTag('obs_op')).keys()),
+          {'tape', 'tape_position'},
+      )
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -76,13 +76,15 @@ def batch_and_ensemble_parallel_rng_key(
     batch_size: int,
     ensemble_size: int,
     seeds: tuple[int, ...],
-    mesh: jax.sharding.Mesh,
+    mesh: jax.sharding.Mesh | None,
 ) -> jax.Array:
   """Create a PRNG key for each batch and ensemble member."""
   rng = jax.random.key(seeds[0])
   for seed in seeds[1:]:
     rng = jax.random.fold_in(rng, seed)
   rng = jax.random.split(rng, (batch_size, ensemble_size))
+  if mesh is None:
+    return rng
   return ensure_sharded_rng_key(rng, mesh=mesh)
 
 
@@ -297,21 +299,27 @@ def create_spmd_mesh(sizes: dict[str, int]) -> jax.sharding.Mesh:
   return jax.sharding.Mesh(mesh_devices, axis_names)
 
 
-def ensure_replicated(pytree: PyTree, *, mesh: jax.sharding.Mesh) -> PyTree:
+def ensure_replicated(
+    pytree: PyTree, *, mesh: jax.sharding.Mesh | None
+) -> PyTree:
   """Ensures that `pytree` is replicated across `mesh`.
 
   Unsharded leaves (`SingleDeviceSharding`, host arrays, scalars, or JIT
   tracers) are replicated onto `NamedSharding(mesh, PartitionSpec())`. If any
   concrete `jax.Array` leaf carries a mismatched `NamedSharding`, a `ValueError`
-  is raised.
+  is raised. If `mesh` is `None`, `pytree` is returned unchanged.
 
   Args:
     pytree: PyTree of arrays to replicate.
-    mesh: Target `jax.sharding.Mesh` across which `pytree` must be replicated.
+    mesh: Target `jax.sharding.Mesh` across which `pytree` must be replicated,
+      or `None` to leave `pytree` unsharded.
 
   Returns:
-    `pytree` with all array leaves replicated across `mesh`.
+    `pytree` with all array leaves replicated across `mesh`, or unchanged if
+    `mesh` is `None`.
   """
+  if mesh is None:
+    return pytree
   replicated_sharding = jax.sharding.NamedSharding(
       mesh, jax.sharding.PartitionSpec()
   )

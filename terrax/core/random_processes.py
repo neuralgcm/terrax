@@ -16,7 +16,7 @@
 import abc
 import dataclasses
 import functools
-from typing import Protocol, Sequence
+from typing import Protocol, Sequence, TypeVar
 import zlib
 
 import coordax as cx
@@ -60,6 +60,18 @@ class RandomnessTape(typing.Randomness):
 
 class TapePosition(typing.Randomness):
   """Variable type for holding integer tape position."""
+
+
+_VarT = TypeVar('_VarT', bound=nnx.Variable)
+
+
+def _wrap_variable(
+    var_type: type[_VarT], value: cx.Field, tag: str | None = None
+) -> _VarT:
+  """Wraps `value` in a `var_type` variable, attaching `tag` if provided."""
+  if tag is None:
+    return var_type(value)
+  return var_type(value, tag=tag)
 
 
 class DistributionLike(Protocol):
@@ -135,6 +147,7 @@ class RecordingSampler(Sampler):
       tape_axis: str | cx.Coordinate = 'tape_idx',
       tape_position: cx.Field | None = None,
       enable_tape_slicing: bool = False,
+      tag: str | None = None,
   ):
     if sampler.sample_coord is None:
       raise ValueError(
@@ -142,10 +155,11 @@ class RecordingSampler(Sampler):
       )
     super().__init__(sampler.sample_coord)
     self.sampler = sampler
-    self.tape = RandomnessTape(tape)
+    self.tag = tag
+    self.tape = _wrap_variable(RandomnessTape, tape, tag)
     if tape_position is None:
       tape_position = cx.field(0)
-    self.tape_position = TapePosition(tape_position)
+    self.tape_position = _wrap_variable(TapePosition, tape_position, tag)
     self.tape_axis = tape_axis
     self.enable_tape_slicing = enable_tape_slicing
 
@@ -163,6 +177,7 @@ class RecordingSampler(Sampler):
       tape_axis: str | cx.Coordinate = 'tape_idx',
       vectorize_coord: cx.Coordinate | None = None,
       enable_tape_slicing: bool = False,
+      tag: str | None = None,
   ):
     """Creates a RecordingSampler with a fixed tape length."""
     if sampler.sample_coord is None:
@@ -179,7 +194,14 @@ class RecordingSampler(Sampler):
     tape_coord = cx.coords.compose(*tape_coord_components)
     tape_data = jnp.zeros(tape_coord.shape)
     tape = cx.field(tape_data, tape_coord)
-    return cls(sampler, tape, tape_axis, tape_position, enable_tape_slicing)
+    return cls(
+        sampler,
+        tape,
+        tape_axis,
+        tape_position,
+        enable_tape_slicing,
+        tag=tag,
+    )
 
   def draw(
       self,
@@ -240,6 +262,7 @@ class TapeSampler(Sampler):
       allow_broadcasting: bool = False,
       tape_position: cx.Field | None = None,
       enable_tape_slicing: bool = False,
+      tag: str | None = None,
   ):
     if sampler.sample_coord is None:
       raise ValueError(
@@ -247,11 +270,12 @@ class TapeSampler(Sampler):
       )
     super().__init__(sampler.sample_coord)
     self.sampler = sampler
-    self.tape = RandomnessTape(tape)
+    self.tag = tag
+    self.tape = _wrap_variable(RandomnessTape, tape, tag)
     self.allow_broadcasting = allow_broadcasting
     if tape_position is None:
       tape_position = cx.field(0)
-    self.tape_position = TapePosition(tape_position)
+    self.tape_position = _wrap_variable(TapePosition, tape_position, tag)
     self.tape_axis = tape_axis
     self.enable_tape_slicing = enable_tape_slicing
 
@@ -420,8 +444,15 @@ class RandomProcessModule(nnx.Module, abc.ABC):
   def __init__(
       self,
       samplers: dict[str, Sampler],
+      *,
+      tag: str | None = None,
   ):
     self.samplers = nnx.Dict(samplers)
+    self.tag = tag
+
+  def _wrap_as_randomness(self, value: cx.Field) -> Randomness:
+    """Wraps `value` in a `Randomness` variable with `self.tag` if set."""
+    return _wrap_variable(Randomness, value, self.tag)
 
   @abc.abstractmethod
   def unconditional_sample(
@@ -456,12 +487,14 @@ class UniformUncorrelated(RandomProcessModule):
       self,
       sampler: Sampler,
       rngs: nnx.Rngs,
+      *,
+      tag: str | None = None,
   ):
-    super().__init__(samplers={'uniform': sampler})
+    super().__init__(samplers={'uniform': sampler}, tag=tag)
     k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
-    self.state_rng = Randomness(rng)
-    self.rng_step = Randomness(cx.field(jnp.uint32(0)))
-    self.core = Randomness(k)
+    self.state_rng = self._wrap_as_randomness(rng)
+    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
+    self.core = self._wrap_as_randomness(k)
 
   @classmethod
   def construct(
@@ -471,10 +504,11 @@ class UniformUncorrelated(RandomProcessModule):
       maxval: float = 1.0,
       *,
       rngs: nnx.Rngs,
+      tag: str | None = None,
   ):
     dist = UniformDistribution(minval, maxval)
     sampler = DistributionSampler(dist, coord)
-    return cls(sampler=sampler, rngs=rngs)
+    return cls(sampler=sampler, rngs=rngs, tag=tag)
 
   @property
   def sampler(self) -> Sampler:
@@ -509,12 +543,14 @@ class NormalUncorrelated(RandomProcessModule):
       self,
       sampler: Sampler,
       rngs: nnx.Rngs,
+      *,
+      tag: str | None = None,
   ):
-    super().__init__(samplers={'normal': sampler})
+    super().__init__(samplers={'normal': sampler}, tag=tag)
     k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
-    self.state_rng = Randomness(rng)
-    self.rng_step = Randomness(cx.field(jnp.uint32(0)))
-    self.core = Randomness(k)
+    self.state_rng = self._wrap_as_randomness(rng)
+    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
+    self.core = self._wrap_as_randomness(k)
 
   @classmethod
   def construct(
@@ -524,10 +560,11 @@ class NormalUncorrelated(RandomProcessModule):
       std: float = 1.0,
       *,
       rngs: nnx.Rngs,
+      tag: str | None = None,
   ):
     dist = NormalDistribution(mean, std)
     sampler = DistributionSampler(dist, coord)
-    return cls(sampler=sampler, rngs=rngs)
+    return cls(sampler=sampler, rngs=rngs, tag=tag)
 
   @property
   def sampler(self) -> Sampler:
@@ -803,9 +840,10 @@ class GaussianRandomField(RandomProcessModule):
       variance_type: nnx.Param | RandomnessParam = RandomnessParam,
       *,
       rngs: nnx.Rngs,
+      tag: str | None = None,
   ):
     """Initializes a Gaussian Random Field."""
-    super().__init__(samplers={'modal_normal': sampler})
+    super().__init__(samplers={'modal_normal': sampler}, tag=tag)
     self.grf = GaussianRandomFieldCore(
         ylm_map=ylm_map,
         dt=dt,
@@ -819,10 +857,12 @@ class GaussianRandomField(RandomProcessModule):
     )
     self.ylm_map = ylm_map
     k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
-    self.state_rng = Randomness(rng)
-    self.rng_step = Randomness(cx.field(jnp.uint32(0)))
+    self.state_rng = self._wrap_as_randomness(rng)
+    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
     sample_fn = lambda k: self.grf.sample_core(k, self.sampler)
-    self.core = Randomness(cx.cmap(sample_fn)(k).tag(self.grf.core_grid))
+    self.core = self._wrap_as_randomness(
+        cx.cmap(sample_fn)(k).tag(self.grf.core_grid)
+    )
 
   @classmethod
   def construct(
@@ -839,6 +879,7 @@ class GaussianRandomField(RandomProcessModule):
       variance_type: nnx.Param | RandomnessParam = RandomnessParam,
       *,
       rngs: nnx.Rngs,
+      tag: str | None = None,
   ):
     dist = TruncatedNormalDistribution(-clip, clip)
     coord = ylm_map.ylm_grid
@@ -855,6 +896,7 @@ class GaussianRandomField(RandomProcessModule):
         correlation_length_type=correlation_length_type,
         variance_type=variance_type,
         rngs=rngs,
+        tag=tag,
     )
 
   @property
@@ -923,6 +965,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       variance_type: nnx.Param | RandomnessParam = RandomnessParam,
       *,
       rngs: nnx.Rngs,
+      tag: str | None = None,
   ):
     if axis.ndim != 1:
       raise ValueError(f'collection_axis must be 1d, got {axis=}')
@@ -969,13 +1012,13 @@ class VectorizedGaussianRandomField(RandomProcessModule):
         corr_lengths, corr_times, vars_nondim
     )
 
-    super().__init__(samplers={'modal_normal': sampler})
+    super().__init__(samplers={'modal_normal': sampler}, tag=tag)
 
     # Initializing the state of the process.
     k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
-    self.state_rng = Randomness(rng)
-    self.rng_step = Randomness(cx.field(jnp.uint32(0)))
-    self.core = Randomness(self._sample_core(k))
+    self.state_rng = self._wrap_as_randomness(rng)
+    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
+    self.core = self._wrap_as_randomness(self._sample_core(k))
 
   @classmethod
   def construct(
@@ -995,6 +1038,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       variance_type: nnx.Param | RandomnessParam = RandomnessParam,
       *,
       rngs: nnx.Rngs,
+      tag: str | None = None,
   ):
     dist = TruncatedNormalDistribution(-clip, clip)
     coord = cx.coords.compose(axis, ylm_map.ylm_grid)
@@ -1012,6 +1056,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
         correlation_length_type=correlation_length_type,
         variance_type=variance_type,
         rngs=rngs,
+        tag=tag,
     )
 
   @property
@@ -1100,6 +1145,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       variance_type: type[nnx.Param | RandomnessParam] = RandomnessParam,
       clip: float = 6.0,
       rngs: nnx.Rngs,
+      tag: str | None = None,
   ):
     """Constructs GRF fields with a range of correlation times and lengths.
 
@@ -1184,6 +1230,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
         correlation_length_type=correlation_length_type,
         variance_type=variance_type,
         rngs=rngs,
+        tag=tag,
     )
 
 

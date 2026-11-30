@@ -15,6 +15,7 @@
 """Tests that transforms produce outputs with expected structure."""
 
 import functools
+import math
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -28,7 +29,10 @@ import numpy as np
 from terrax.core import coordinates
 from terrax.core import random_processes
 from terrax.core import transforms
+from terrax.core import typing
+from terrax.core import xarray_utils
 from terrax.toy_model_examples import lorenz96
+import xarray
 
 
 def _add_dummy_timedelta(
@@ -434,6 +438,207 @@ class Lorenz96Test(parameterized.TestCase):
       self.assertEqual(observed['slow']['x'].coordinate, k)
       self.assertFalse(np.allclose(observed['slow']['x'].data, x0))
     np.testing.assert_allclose(learned.x.get_value().data, 0.9 * x0, rtol=1e-6)
+
+  def test_generate_random_state(self):
+    """Tests single- and two-scale random state generation."""
+    k, j = self.k, self.j
+    with self.subTest('two_scale'):
+      state = lorenz96.generate_random_state(
+          k, j, jax.random.key(0), x_scale=2.0, y_scale=0.5, time=self.t0
+      )
+      self.assertEqual(set(state), {'slow', 'fast'})
+      self.assertEqual(state['slow']['x'].coordinate, k)
+      self.assertEqual(state['slow']['time'].coordinate, cx.Scalar())
+      self.assertEqual(state['fast']['y'].coordinate, cx.coords.compose(k, j))
+      self.assertEqual(state['slow']['time'].data, self.t0)
+      model = lorenz96.Lorenz96WithTwoScales(k_axis=k, j_axis=j)
+      model.assimilate(state)
+      cx.testing.assert_fields_equal(model.x.get_value(), state['slow']['x'])
+      cx.testing.assert_fields_equal(model.y.get_value(), state['fast']['y'])
+      cx.testing.assert_fields_equal(
+          model.time.get_value(), state['slow']['time']
+      )
+
+    with self.subTest('single_scale'):
+      state = lorenz96.generate_random_state(k, None, jax.random.key(1))
+      self.assertEqual(set(state), {'slow'})
+      self.assertEqual(state['slow']['x'].coordinate, k)
+      self.assertEqual(state['slow']['time'].coordinate, cx.Scalar())
+      model = lorenz96.Lorenz96(k_axis=k)
+      model.assimilate(state)
+      cx.testing.assert_fields_equal(model.x.get_value(), state['slow']['x'])
+
+  def test_assimilate_without_timedelta(self):
+    """Tests that assimilate and xarray reading accept untimed inputs."""
+    k, j, t0 = self.k, self.j, self.t0
+    kj = cx.coords.compose(k, j)
+    timed_slow = _make_x_l96_inputs(k, t0)
+    timed_fast = _make_y_l96_inputs(k, j, t0)
+    untimed_slow = jax.tree.map(
+        lambda f: f.isel(timedelta=-1), timed_slow, is_leaf=cx.is_field
+    )
+    untimed_fast = jax.tree.map(
+        lambda f: f.isel(timedelta=-1), timed_fast, is_leaf=cx.is_field
+    )
+
+    with self.subTest('two_scale'):
+      m_timed = lorenz96.Lorenz96WithTwoScales(k_axis=k, j_axis=j)
+      m_untimed = lorenz96.Lorenz96WithTwoScales(k_axis=k, j_axis=j)
+      m_timed.assimilate({**timed_slow, **timed_fast})
+      m_untimed.assimilate({**untimed_slow, **untimed_fast})
+      cx.testing.assert_fields_equal(
+          m_timed.x.get_value(), m_untimed.x.get_value()
+      )
+      cx.testing.assert_fields_equal(
+          m_timed.y.get_value(), m_untimed.y.get_value()
+      )
+      cx.testing.assert_fields_equal(
+          m_timed.time.get_value(), m_untimed.time.get_value()
+      )
+
+    with self.subTest('single_scale'):
+      m_timed = lorenz96.Lorenz96(k_axis=k)
+      m_untimed = lorenz96.Lorenz96(k_axis=k)
+      m_timed.assimilate(timed_slow)
+      m_untimed.assimilate(untimed_slow)
+      cx.testing.assert_fields_equal(
+          m_timed.x.get_value(), m_untimed.x.get_value()
+      )
+      cx.testing.assert_fields_equal(
+          m_timed.time.get_value(), m_untimed.time.get_value()
+      )
+
+    with self.subTest('fast_mode'):
+      m_timed = lorenz96.Lorenz96FastMode(k_axis=k, j_axis=j)
+      m_untimed = lorenz96.Lorenz96FastMode(k_axis=k, j_axis=j)
+      m_timed.assimilate(timed_fast)
+      m_untimed.assimilate(untimed_fast)
+      cx.testing.assert_fields_equal(
+          m_timed.y.get_value(), m_untimed.y.get_value()
+      )
+      cx.testing.assert_fields_equal(
+          m_timed.time.get_value(), m_untimed.time.get_value()
+      )
+
+    with self.subTest('model_inputs_from_xarray_scalar_and_sliced_time'):
+      times = np.array(
+          [np.datetime64('2000-01-01'), np.datetime64('2000-01-02')]
+      )
+      x_vals = np.arange(2 * k.shape[0], dtype=np.float32).reshape(
+          2, k.shape[0]
+      )
+      y_vals = np.arange(2 * math.prod(kj.shape), dtype=np.float32).reshape(
+          2, *kj.shape
+      )
+      ds = {
+          'slow': xarray.Dataset(
+              {'x': (('time', 'k'), x_vals)},
+              coords={'time': times, 'k': k.ticks},
+          ),
+          'fast': xarray.Dataset(
+              {'y': (('time', 'k', 'j'), y_vals)},
+              coords={'time': times, 'k': k.ticks, 'j': j.ticks},
+          ),
+      }
+      scalar_ds = {name: d.sel(time=times[0]) for name, d in ds.items()}
+      sliced_ds = {name: d.sel(time=[times[0]]) for name, d in ds.items()}
+      for model_cls, kwargs in (
+          (lorenz96.Lorenz96WithTwoScales, dict(k_axis=k, j_axis=j)),
+          (lorenz96.Lorenz96, dict(k_axis=k)),
+          (lorenz96.Lorenz96FastMode, dict(k_axis=k, j_axis=j)),
+      ):
+        m_scalar = model_cls(**kwargs)
+        m_sliced = model_cls(**kwargs)
+        scalar_inputs = xarray_utils.model_inputs_from_xarray(
+            scalar_ds, m_scalar
+        )
+        sliced_inputs = xarray_utils.model_inputs_from_xarray(
+            sliced_ds, m_sliced
+        )
+        for group in scalar_inputs.values():
+          for field in group.values():
+            self.assertNotIn('timedelta', field.dims)
+        m_scalar.assimilate(scalar_inputs)
+        m_sliced.assimilate(sliced_inputs)
+        for key in m_scalar.prognostics:
+          cx.testing.assert_fields_equal(
+              m_scalar.prognostics[key], m_sliced.prognostics[key]
+          )
+
+  def test_correlated_noise_tag(self):
+    """Tests that CorrelatedNoise attaches optional tags to Randomness."""
+    tagged = lorenz96.CorrelatedNoise(
+        coord=self.k, rngs=nnx.Rngs(0), tag='dynamics'
+    )
+    untagged = lorenz96.CorrelatedNoise(coord=self.k, rngs=nnx.Rngs(0))
+    tagged_vars = nnx.state(
+        tagged, nnx.All(typing.Randomness, nnx.WithTag('dynamics'))
+    )
+    all_vars = nnx.state(tagged, typing.Randomness)
+    self.assertEqual(
+        set(dict(nnx.to_flat_state(tagged_vars)).keys()),
+        set(dict(nnx.to_flat_state(all_vars)).keys()),
+    )
+    self.assertLen(nnx.to_flat_state(tagged_vars), 3)
+    self.assertEmpty(nnx.state(tagged, nnx.WithTag('other')))
+    self.assertEmpty(nnx.state(untagged, nnx.WithTag('dynamics')))
+
+  def test_harmonics(self):
+    """Tests orthonormal rfft harmonics transform."""
+    k = lorenz96.ring_axis(16)
+    mode = 2
+    signal = np.cos(2 * np.pi * mode * np.arange(16) / 16)
+    out = lorenz96.Harmonics('k')({'x': cx.field(signal, k)})['x']
+    self.assertEqual(out.dims, ('part', 'wavenumber'))
+    np.testing.assert_array_equal(out.axes['part'].ticks, ['real', 'imag'])
+    np.testing.assert_array_equal(out.axes['wavenumber'].ticks, np.arange(9))
+    expected_real = np.zeros(9)
+    expected_real[mode] = np.sqrt(16) / 2
+    np.testing.assert_allclose(
+        out.sel(part='real').data, expected_real, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        out.sel(part='imag').data, np.zeros(9), atol=1e-5
+    )
+    with self.assertRaisesRegex(ValueError, 'is not a dimension'):
+      lorenz96.Harmonics('j')({'x': cx.field(signal, k)})
+
+  @parameterized.named_parameters(
+      dict(testcase_name='size_1', size=1, expected_offsets=[0]),
+      dict(testcase_name='size_3', size=3, expected_offsets=[-1, 0, 1]),
+      dict(testcase_name='size_4', size=4, expected_offsets=[-2, -1, 0, 1]),
+      dict(testcase_name='size_5', size=5, expected_offsets=[-2, -1, 0, 1, 2]),
+  )
+  def test_patches_centered(self, size, expected_offsets):
+    """Tests that Patches extracts centered periodic neighborhoods."""
+    k = lorenz96.ring_axis(8)
+    values = np.arange(8, dtype=np.float32)
+    field = cx.field(values, k)
+    out = lorenz96.Patches(dim='k', size=size)({'x': field})['x']
+    self.assertEqual(out.dims, ('k', 'patch'))
+    self.assertEqual(out.axes['k'], k)
+    np.testing.assert_array_equal(out.axes['patch'].ticks, expected_offsets)
+    for offset in expected_offsets:
+      np.testing.assert_array_equal(
+          out.sel(patch=offset).data, np.roll(values, -offset)
+      )
+
+  def test_patches_preserves_other_dims_and_validates(self):
+    """Tests Patches axis placement on 2D fields and argument validation."""
+    k, j = lorenz96.ring_axis(4, 'k'), lorenz96.ring_axis(6, 'j')
+    kj = cx.coords.compose(k, j)
+    field = cx.field(np.arange(24, dtype=np.float32).reshape(4, 6), kj)
+    out = lorenz96.Patches(dim='j', size=3, patch_dim='nbr')({'y': field})['y']
+    self.assertEqual(out.dims, ('k', 'j', 'nbr'))
+    self.assertEqual(out.axes['k'], k)
+    self.assertEqual(out.axes['j'], j)
+    np.testing.assert_array_equal(out.sel(nbr=0).data, field.data)
+    with self.assertRaisesRegex(ValueError, 'is not a dimension'):
+      lorenz96.Patches(dim='missing', size=3)({'y': field})
+    with self.assertRaisesRegex(ValueError, 'must be between 1'):
+      lorenz96.Patches(dim='j', size=0)({'y': field})
+    with self.assertRaisesRegex(ValueError, 'must be between 1'):
+      lorenz96.Patches(dim='j', size=7)({'y': field})
 
 
 if __name__ == '__main__':

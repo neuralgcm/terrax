@@ -41,6 +41,53 @@ def ring_axis(size: int, name: str = 'k') -> cx.LabeledAxis:
   return cx.LabeledAxis(name, np.arange(size))
 
 
+def generate_random_state(
+    k: cx.Coordinate,
+    j: cx.Coordinate | None,
+    rng: jax.Array,
+    x_scale: float = 1.0,
+    y_scale: float = 0.1,
+    *,
+    time: jdt.Datetime | np.datetime64 | str = np.datetime64('2000-01-01'),
+) -> dict[str, dict[str, cx.Field]]:
+  """Returns a random initial state for a one- or two-scale Lorenz-96 model.
+
+  Args:
+    k: Coordinate of the slow variables `x`.
+    j: Coordinate of the fast variables `y` attached to each slow variable, or
+      `None` for a single-scale state.
+    rng: JAX PRNG key.
+    x_scale: Standard deviation of the initial `x` values.
+    y_scale: Standard deviation of the initial `y` values (when `j` is set).
+    time: Initial timestamp of the state.
+
+  Returns:
+    Input dictionary suitable for `assimilate`, with `'slow'` (`'x'`, `'time'`)
+    and, when `j` is not `None`, `'fast'` (`'y'`).
+  """
+  t = time if isinstance(time, jdt.Datetime) else jdt.to_datetime(time)
+  time_field = cx.field(t)  # pyrefly: ignore[bad-argument-type]
+  if j is None:
+    x = cx.field(x_scale * jax.random.normal(rng, k.shape), k)
+    return {'slow': {'x': x, 'time': time_field}}
+  kx, ky = jax.random.split(rng)
+  kj = cx.coords.compose(k, j)
+  return {
+      'slow': {
+          'x': cx.field(x_scale * jax.random.normal(kx, k.shape), k),
+          'time': time_field,
+      },
+      'fast': {
+          'y': cx.field(y_scale * jax.random.normal(ky, kj.shape), kj),
+      },
+  }
+
+
+def _slice_last_time(field: cx.Field) -> cx.Field:
+  """Returns the last `timedelta` slice of `field`, or `field` if untimed."""
+  return field.isel(timedelta=-1) if 'timedelta' in field.dims else field
+
+
 def lorenz96_x_term(x: jax.Array, f: float) -> jax.Array:
   """Computes uncoupled term for `X` variables in L96 system."""
   x_p1 = jnp.roll(x, -1)
@@ -92,6 +139,77 @@ class StencilFeatures(transforms.PytreeTransformABC):
       name = self.key if shift == 0 else f'{self.key}{shift:+d}'
       features[name] = roll_fn(x).tag(self.coord)
     return features
+
+
+@nnx.dataclass
+class Harmonics(transforms.PytreeFieldTransformABC):
+  """Real discrete Fourier transform of fields along `dim`.
+
+  Returns the real and imaginary parts of the harmonics stacked along a `part`
+  axis, indexed by `wavenumber`. The transform is orthonormal, so the
+  coefficients have the same units and scale as grid-point values. Used as a
+  `getter` of `evaluators.Evaluator`, it turns per-point metrics into
+  per-harmonic ones, e.g. to check whether an ensemble is calibrated at every
+  spatial scale.
+
+  `dim` is treated as periodic. For a window of lead times this means that
+  every harmonic mixes all lead times in the window.
+
+  Attributes:
+    dim: Dimension to transform, e.g. `'k'` for spatial or `'lead_time'` for
+      temporal harmonics.
+  """
+
+  dim: str
+
+  def _transform_field(self, field: cx.Field) -> cx.Field:
+    if self.dim not in field.dims:
+      raise ValueError(f'{self.dim=} is not a dimension of {field.dims=}.')
+    size = field.named_shape[self.dim]
+    part = cx.LabeledAxis('part', np.array(['real', 'imag']))
+    wavenumber = cx.LabeledAxis('wavenumber', np.arange(size // 2 + 1))
+
+    def harmonics(x):
+      coefficients = jnp.fft.rfft(x, norm='ortho')
+      return jnp.stack([coefficients.real, coefficients.imag])
+
+    return cx.cmap(harmonics)(field.untag(self.dim)).tag(part, wavenumber)
+
+
+@nnx.dataclass
+class Patches(transforms.PytreeFieldTransformABC):
+  """Stacks centered patches of neighboring points on a ring along a new dim.
+
+  Patch `p` of a field `f` holds the `size` values around `p` along the
+  periodic `dim`, at offsets `-(size // 2), ..., size - 1 - size // 2` (for odd
+  `size`, symmetric around `f[p]`), stacked along `patch_dim`.
+
+  Attributes:
+    dim: Periodic dimension along which patches are extracted.
+    size: Number of points in a patch.
+    patch_dim: Name of the new dimension that indexes offsets within a patch.
+  """
+
+  dim: str
+  size: int
+  patch_dim: str = 'patch'
+
+  def _transform_field(self, field: cx.Field) -> cx.Field:
+    if self.dim not in field.dims:
+      raise ValueError(f'{self.dim=} is not a dimension of {field.dims=}.')
+    ring_size = field.named_shape[self.dim]
+    if not 1 <= self.size <= ring_size:
+      raise ValueError(
+          f'{self.size=} must be between 1 and the size of {self.dim!r},'
+          f' {ring_size}.'
+      )
+    centers = np.arange(ring_size)
+    offsets = np.arange(self.size) - self.size // 2
+    indices = (centers[:, np.newaxis] + offsets) % ring_size  # (dim, patch).
+    patch = cx.LabeledAxis(self.patch_dim, offsets)
+    axis = field.axes.get(self.dim, self.dim)
+    # `dim` and the new patch axis take the place of `dim`.
+    return cx.cpmap(lambda x: x[indices])(field.untag(axis)).tag(axis, patch)
 
 
 def _ring_distance(size: int) -> np.ndarray:
@@ -211,6 +329,7 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
       drift: float = 0.0,
       learnable: Sequence[NoiseParameter] = (),
       rngs: nnx.Rngs,
+      tag: str | None = None,
   ):
     """Constructs the process.
 
@@ -227,6 +346,7 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
       learnable: Names of the arguments above that are trained. Parameters that
         are switched off (`0` or `None`) cannot be trained, except for `drift`.
       rngs: Random number generators for the initial state of the process.
+      tag: Optional tag attached to the `Randomness` variables of this process.
     """
     learnable = tuple(learnable)
     if dim not in coord.dims:
@@ -255,7 +375,7 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
         raise ValueError(f'{name!r} is switched off and cannot be learnable.')
     distribution = random_processes.NormalDistribution()
     sampler = random_processes.DistributionSampler(distribution, coord)
-    super().__init__(samplers={'normal': sampler})
+    super().__init__(samplers={'normal': sampler}, tag=tag)
     self.coord = coord
     self.dim = dim
     self._correlation_steps = correlation_steps
@@ -267,9 +387,9 @@ class CorrelatedNoise(random_processes.RandomProcessModule):
     }
     self.raw_parameters = nnx.Dict(raw_parameters)
     k, rng = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rngs.params())
-    self.state_rng = random_processes.Randomness(rng)
-    self.rng_step = random_processes.Randomness(cx.field(jnp.uint32(0)))
-    self.core = random_processes.Randomness(self.sampler.draw(k))
+    self.state_rng = self._wrap_as_randomness(rng)
+    self.rng_step = self._wrap_as_randomness(cx.field(jnp.uint32(0)))
+    self.core = self._wrap_as_randomness(self.sampler.draw(k))
 
   @property
   def sampler(self) -> random_processes.Sampler:
@@ -416,14 +536,16 @@ class Lorenz96Base(api.Model):
     if hasattr(self, 'x'):
       cs = {'x': self.x.get_value().coordinate, 'time': cx.Scalar()}
       specs['slow'] = {
-          k: data_specs.CoordSpec.with_any_timedelta(v) for k, v in cs.items()
+          k: data_specs.CoordSpec.with_any_timedelta(v, optional_timedelta=True)
+          for k, v in cs.items()
       }
     if hasattr(self, 'y'):
       cs = {'y': self.y.get_value().coordinate}
       if not hasattr(self, 'x'):  # fast-only
         cs['time'] = cx.Scalar()
       specs['fast'] = {
-          k: data_specs.CoordSpec.with_any_timedelta(v) for k, v in cs.items()
+          k: data_specs.CoordSpec.with_any_timedelta(v, optional_timedelta=True)
+          for k, v in cs.items()
       }
     return specs
 
@@ -453,10 +575,9 @@ class Lorenz96WithTwoScales(Lorenz96Base):
 
   @module_utils.ensure_unchanged_state_structure
   def assimilate(self, inputs: dict[str, dict[str, cx.Field]]) -> None:
-    slice_last_time = lambda f: f.isel(timedelta=-1)
-    self.x.set_value(slice_last_time(inputs['slow']['x']))
-    self.y.set_value(slice_last_time(inputs['fast']['y']))
-    self.time.set_value(slice_last_time(inputs['slow']['time']))
+    self.x.set_value(_slice_last_time(inputs['slow']['x']))
+    self.y.set_value(_slice_last_time(inputs['fast']['y']))
+    self.time.set_value(_slice_last_time(inputs['slow']['time']))
 
   @module_utils.ensure_unchanged_state_structure
   def advance(self) -> None:
@@ -567,9 +688,8 @@ class SingleScaleBase(Lorenz96Base):
 
   @module_utils.ensure_unchanged_state_structure
   def assimilate(self, inputs: dict[str, dict[str, cx.Field]]) -> None:
-    slice_last_time = lambda f: f.isel(timedelta=-1)
-    self.x.set_value(slice_last_time(inputs['slow']['x']))
-    self.time.set_value(slice_last_time(inputs['slow']['time']))
+    self.x.set_value(_slice_last_time(inputs['slow']['x']))
+    self.time.set_value(_slice_last_time(inputs['slow']['time']))
 
 
 @nnx.dataclass
@@ -640,9 +760,8 @@ class Lorenz96FastMode(Lorenz96Base):
 
   @module_utils.ensure_unchanged_state_structure
   def assimilate(self, inputs: dict[str, dict[str, cx.Field]]) -> None:
-    slice_last_time = lambda f: f.isel(timedelta=-1)
-    self.y.set_value(slice_last_time(inputs['fast']['y']))
-    self.time.set_value(slice_last_time(inputs['fast']['time']))
+    self.y.set_value(_slice_last_time(inputs['fast']['y']))
+    self.time.set_value(_slice_last_time(inputs['fast']['time']))
 
   @module_utils.ensure_unchanged_state_structure
   def advance(self) -> None:
