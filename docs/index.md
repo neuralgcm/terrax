@@ -61,6 +61,7 @@ layers_towers_transforms_tutorial.ipynb
 
 lorenz96_01_models_and_inference.ipynb
 lorenz96_02_training.ipynb
+lorenz96_03_evaluation.ipynb
 ```
 
 ```{toctree}
