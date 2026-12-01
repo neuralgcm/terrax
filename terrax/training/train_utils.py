@@ -91,6 +91,10 @@ def batch_and_ensemble_parallel_rng_key(
 def get_tpu_physical_mesh_shape() -> tuple[int, int, int] | None:
   """Get the shape of the TPU connectivity torus for v4 or v5 chips."""
   jax_devices = jax.devices()
+  if jax_devices[0].platform != 'tpu':
+    # Recent jax gives GPU devices a "coords" attribute too, but GPUs are not
+    # laid out on a TPU torus.
+    return None
   try:
     device_coords = [d.coords for d in jax_devices]
   except AttributeError:
