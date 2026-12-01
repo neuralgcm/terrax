@@ -338,10 +338,51 @@ class ModuleUtilsTest(parameterized.TestCase):
   def test_merge_vectorized_axes_raises_error(self):
     b = cx.SizedAxis('batch', 3)
     e = cx.SizedAxis('ensemble', 2)
-    spec1 = {typing.Prognostic: b}
-    spec2 = {(typing.Prognostic, typing.Diagnostic): e}
+    spec1 = {(typing.Prognostic, typing.Diagnostic): b}
+    spec2 = {(typing.Diagnostic, typing.DynamicInput): e}
     with self.assertRaisesRegex(ValueError, 'potentially overlapping filters'):
       module_utils.merge_vectorized_axes(spec1, spec2)
+
+  def test_merge_vectorized_axes_splits_subset_filters(self):
+    m = cx.SizedAxis('member', 4)
+    o = cx.SizedAxis('obs_draws', 6)
+    o2 = cx.SizedAxis('obs_draws_2', 5)
+    op_noise = nnx.All(typing.Randomness, nnx.WithTag('operator'))
+    op2_noise = nnx.All(typing.Randomness, nnx.WithTag('operator_2'))
+    core_noise = nnx.All(typing.Randomness, nnx.WithTag('core'))
+
+    with self.subTest('uniform_then_fractional'):
+      merged = module_utils.merge_vectorized_axes(
+          {op_noise: o}, {typing.SimulationVariable: m, ...: cx.Scalar()}
+      )
+      self.assertEqual(merged[op_noise], cx.coords.compose(o, m))
+      rem = nnx.All(typing.SimulationVariable, nnx.Not(op_noise))
+      self.assertEqual(merged[rem], m)
+      self.assertTrue(module_utils.is_filter_subset(typing.Prognostic, rem))
+      self.assertTrue(module_utils.is_filter_subset(core_noise, rem))
+      self.assertFalse(module_utils.is_filter_subset(typing.Randomness, rem))
+
+    with self.subTest('fractional_then_uniform'):
+      merged = module_utils.merge_vectorized_axes(
+          {typing.SimulationVariable: m}, {op_noise: o, ...: cx.Scalar()}
+      )
+      self.assertEqual(merged[op_noise], cx.coords.compose(m, o))
+      rem = nnx.All(typing.SimulationVariable, nnx.Not(op_noise))
+      self.assertEqual(merged[rem], m)
+
+    with self.subTest('multi_stage_chained_subsets'):
+      m1 = module_utils.merge_vectorized_axes(
+          {op_noise: o}, {typing.SimulationVariable: m, ...: cx.Scalar()}
+      )
+      m2 = module_utils.merge_vectorized_axes({op2_noise: o2}, m1)
+      self.assertEqual(m2[op_noise], cx.coords.compose(o, m))
+      self.assertEqual(m2[op2_noise], cx.coords.compose(o2, m))
+      rem2 = nnx.All(
+          typing.SimulationVariable, nnx.Not(op_noise), nnx.Not(op2_noise)
+      )
+      self.assertEqual(m2[rem2], m)
+      self.assertTrue(module_utils.is_filter_subset(typing.Prognostic, rem2))
+      self.assertTrue(module_utils.is_filter_subset(core_noise, rem2))
 
 
 class StateInAxesUtilTest(parameterized.TestCase):
@@ -574,6 +615,108 @@ class VectorizeModuleFnTest(parameterized.TestCase):
       result_x_reordered = eb_vectorized_fn(module, x_reordered)
       self.assertEqual(result_x_reordered.coordinate, eb)
       np.testing.assert_allclose(result_x_reordered.data, expected_data)
+
+
+class FractionalVectorizationUtilsTest(parameterized.TestCase):
+  """Tests disjoint vectorization, non-leading axis reorder, and tag restore."""
+
+  def test_vectorize_module_rejects_overlapping_filters(self):
+    module = MockModule()
+    b, e = cx.SizedAxis('batch', 3), cx.SizedAxis('ensemble', 2)
+    with self.assertRaisesRegex(ValueError, 'matches multiple filters'):
+      module_utils.vectorize_module(
+          module, {typing.SimulationVariable: b, typing.Prognostic: e}
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='type', f=typing.Prognostic, expected=True),
+      dict(testcase_name='tag', f='operator', expected=True),
+      dict(testcase_name='ellipsis', f=..., expected=True),
+      dict(
+          testcase_name='type_and_tag',
+          f=nnx.All(typing.Randomness, nnx.WithTag('operator')),
+          expected=True,
+      ),
+      dict(
+          testcase_name='tuple_with_negation',
+          f=(typing.Prognostic, nnx.Not(nnx.WithTag('operator'))),
+          expected=True,
+      ),
+      dict(testcase_name='path', f=nnx.PathContains('u'), expected=False),
+      dict(
+          testcase_name='path_in',
+          f=nnx.filterlib.PathIn(('u',)),
+          expected=False,
+      ),
+      dict(
+          testcase_name='nested_path',
+          f=nnx.Any(
+              typing.Diagnostic,
+              nnx.Not(nnx.All(typing.Prognostic, nnx.PathContains('u'))),
+          ),
+          expected=False,
+      ),
+      dict(testcase_name='callable', f=lambda path, x: True, expected=False),
+  )
+  def test_is_type_and_tag_filter(self, f, expected):
+    self.assertEqual(module_utils.is_type_and_tag_filter(f), expected)
+
+  def test_vectorize_module_ellipsis_applies_only_to_remainder(self):
+    module = MockModule()
+    b, e = cx.SizedAxis('batch', 3), cx.SizedAxis('ensemble', 2)
+    module_utils.vectorize_module(
+        module, {typing.Prognostic: b, ...: e}
+    )
+    self.assertEqual(module.u.dims, ('batch', 'x'))
+    self.assertEqual(module.u_sum.dims, ('ensemble',))
+    self.assertEqual(module.u_trajectory.dims, ('ensemble', 'timedelta', 'x'))
+
+  def test_vectorize_module_fn_non_leading_axis_and_error_restore(self):
+    @nnx.dataclass
+    class PairModule(nnx.Module):
+      x: typing.Prognostic = nnx.data(
+          default_factory=lambda: typing.Prognostic(
+              cx.field(jnp.arange(3.0), cx.SizedAxis('k', 3))
+          )
+      )
+      noise: typing.Randomness = nnx.data(
+          default_factory=lambda: typing.Randomness(
+              cx.field(jnp.ones(3), cx.SizedAxis('k', 3)), tag='operator'
+          )
+      )
+
+    m = cx.SizedAxis('member', 2)
+    o = cx.SizedAxis('obs_draws', 4)
+    op_noise = nnx.All(typing.Randomness, nnx.WithTag('operator'))
+
+    # Uniform -> fractional leaves `noise` with ('obs_draws', 'member', 'k')
+    # so mapping over `member` alone hits a non-leading mapped axis.
+    mod = PairModule()
+    module_utils.vectorize_module(mod, {typing.SimulationVariable: m})
+    v_axes = {typing.SimulationVariable: m, ...: cx.Scalar()}
+    module_utils.vectorize_module(mod, {op_noise: o})
+    v_axes = module_utils.merge_vectorized_axes({op_noise: o}, v_axes)
+    self.assertEqual(mod.noise.get_value().dims, ('obs_draws', 'member', 'k'))
+
+    def read_x(module, delta):
+      return module.x.get_value() + delta
+
+    delta = cx.field(
+        jnp.arange(6.0).reshape(3, 2), cx.SizedAxis('k', 3), m
+    )
+    out = module_utils.vectorize_module_fn(read_x, v_axes, m)(mod, delta)
+    self.assertEqual(out.dims, ('member', 'k'))
+    # Original dim order on non-leading `noise` is preserved after vmap.
+    self.assertEqual(mod.noise.get_value().dims, ('obs_draws', 'member', 'k'))
+
+    def failing_fn(module):
+      del module
+      raise RuntimeError('boom')
+
+    with self.assertRaisesRegex(RuntimeError, 'boom'):
+      module_utils.vectorize_module_fn(failing_fn, v_axes, m)(mod)
+    self.assertEqual(mod.x.get_value().dims, ('member', 'k'))
+    self.assertEqual(mod.noise.get_value().dims, ('obs_draws', 'member', 'k'))
 
 
 if __name__ == '__main__':

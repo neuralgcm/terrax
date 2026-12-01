@@ -107,8 +107,18 @@ def ensure_unchanged_state_structure(
 def vectorize_module(
     module: nnx.Module,
     vectorization_specs: dict[nnx.filterlib.Filter, cx.Coordinate],
+    *,
+    validate_filter_matches: bool = False,
 ) -> None:
-  """Vectorizes the state of a `module` in place using `vectorization_specs`."""
+  """Vectorizes the state of a `module` in place using `vectorization_specs`.
+
+  Args:
+    module: Module whose state will be vectorized in place.
+    vectorization_specs: Mapping from NNX filters to vectorization axes. Use
+      `...` (not `True`) for the catch-all remainder filter.
+    validate_filter_matches: If True, raise a `ValueError` if any non-`...`
+      filter in `vectorization_specs` matches no variables on `module`.
+  """
 
   def broadcast(x: cx.Field, coord: cx.Coordinate) -> cx.Field:
     if not cx.is_field(x):
@@ -123,13 +133,63 @@ def vectorize_module(
       )
     return x.broadcast_like(cx.coords.compose(coord, x.coordinate))
 
-  for k, coord in vectorization_specs.items():
-    k_state = jax.tree.map(
-        functools.partial(broadcast, coord=coord),
-        nnx.state(module, k),
-        is_leaf=cx.is_field,
+  if any(isinstance(f, bool) and f for f in vectorization_specs):
+    raise ValueError(
+        'Use `...` instead of `True` as the catch-all filter in '
+        'vectorization_specs.'
     )
-    nnx.update(module, k_state)
+  specific = [
+      (f, nnx.filterlib.to_predicate(f), coord)
+      for f, coord in vectorization_specs.items()
+      if f is not ...
+  ]
+  catchall_coord = vectorization_specs.get(...)
+
+  matched_filters: set[nnx.filterlib.Filter] = set()
+  updates = []
+  for path, variable in nnx.to_flat_state(nnx.state(module)):
+    hits = [(f, c) for f, pred, c in specific if pred(path, variable)]
+    if len(hits) > 1:
+      raise ValueError(
+          f'Variable at path {path!r} matches multiple filters in '
+          f'vectorization_specs: {[f for f, _ in hits]!r}. Filters within a '
+          'single vectorization_specs mapping must be disjoint.'
+      )
+    if hits:
+      matched_filters.add(hits[0][0])
+    target = hits[0][1] if hits else catchall_coord
+    if target is not None and target.ndim > 0:
+      updates.append((
+          path,
+          jax.tree.map(
+              functools.partial(broadcast, coord=target),
+              variable,
+              is_leaf=cx.is_field,
+          ),
+      ))
+  if validate_filter_matches:
+    unmatched = [f for f, _, _ in specific if f not in matched_filters]
+    if unmatched:
+      raise ValueError(
+          'The following filters in `vectorization_specs` matched no variables'
+          f' on {type(module).__name__}: {unmatched!r}.'
+      )
+  if updates:
+    nnx.update(module, nnx.from_flat_state(updates))
+
+
+def _state_slices_for_axes(
+    module: nnx.Module,
+    vectorized_axes: dict[nnx.filterlib.Filter, cx.Coordinate],
+) -> list[tuple[nnx.filterlib.Filter, cx.Coordinate, nnx.State]]:
+  """Partitions `module` state across `vectorized_axes`, routing `...` last."""
+  items = sorted(vectorized_axes.items(), key=lambda kv: kv[0] is ...)
+  if not items:
+    return []
+  filters = [f for f, _ in items]
+  states = nnx.state(module, *filters)
+  slices = (states,) if len(filters) == 1 else states
+  return [(f, c, s) for (f, c), s in zip(items, slices)]
 
 
 def untag_module_state(
@@ -165,12 +225,20 @@ def untag_module_state(
         f' ["{axes_not_in_vectorized_axes}"] that are not present in'
         f' {vectorized_axes=}'
     )
-  for state_filter, coord in vectorized_axes.items():
-    untag_components = [ax for ax in coordinate.axes if ax in coord.axes]
+  # Compute all slice updates before applying any, so that a failure (e.g. a
+  # variable that lacks the axis) leaves the module untouched.
+  updates = []
+  for _, coord, state_to_untag in _state_slices_for_axes(
+      module, vectorized_axes
+  ):
+    # `cx.untag` requires dims in the order in which they appear on the slice,
+    # which may differ from their order in `coordinate`.
+    untag_components = [ax for ax in coord.axes if ax in coordinate.axes]
     if untag_components:
       untag_axis = cx.coords.compose(*untag_components)
-      state_to_untag = nnx.state(module, state_filter)
-      nnx.update(module, cx.untag(state_to_untag, untag_axis))
+      updates.append(cx.untag(state_to_untag, untag_axis))
+  for update in updates:
+    nnx.update(module, update)
 
 
 def tag_module_state(
@@ -206,12 +274,15 @@ def tag_module_state(
         f' ["{axes_not_in_vectorized_axes}"] that are not present in'
         f' {vectorized_axes=}'
     )
-  for state_filter, coord in vectorized_axes.items():
-    tag_components = [ax for ax in coordinate.axes if ax in coord.axes]
+  # Mirrors `untag_module_state`: slice order, and all-or-nothing updates.
+  updates = []
+  for _, coord, state_to_tag in _state_slices_for_axes(module, vectorized_axes):
+    tag_components = [ax for ax in coord.axes if ax in coordinate.axes]
     if tag_components:
       tag_axis = cx.coords.compose(*tag_components)
-      state_to_untag = nnx.state(module, state_filter)
-      nnx.update(module, cx.tag(state_to_untag, tag_axis))
+      updates.append(cx.tag(state_to_tag, tag_axis))
+  for update in updates:
+    nnx.update(module, update)
 
 
 def _are_certainly_disjoint_predicates(
@@ -227,7 +298,7 @@ def _are_certainly_disjoint_predicates(
     return isinstance(p2, nnx.filterlib.Nothing)
 
   if isinstance(p1, nnx.filterlib.Not):  # Handle Not.
-    if p1.predicate == p2:
+    if _is_certainly_subset_predicate(p2, p1.predicate):
       return True
 
   if isinstance(p1, nnx.filterlib.Any):  # Handle Any.
@@ -276,23 +347,32 @@ def _is_certainly_subset_predicate(
         _is_certainly_subset_predicate(sub_p, p2) for sub_p in p1.predicates
     )
 
-  if isinstance(p2, nnx.filterlib.Any):
-    return any(
-        _is_certainly_subset_predicate(p1, sub_p) for sub_p in p2.predicates
-    )
-
-  if isinstance(p1, nnx.filterlib.All):
-    return any(
-        _is_certainly_subset_predicate(sub_p, p2) for sub_p in p1.predicates
-    )
-
   if isinstance(p2, nnx.filterlib.All):
     return all(
         _is_certainly_subset_predicate(p1, sub_p) for sub_p in p2.predicates
     )
 
-  if isinstance(p1, nnx.filterlib.Not) and isinstance(p2, nnx.filterlib.Not):
-    return _is_certainly_subset_predicate(p2.predicate, p1.predicate)
+  if isinstance(p2, nnx.filterlib.Any) and any(
+      _is_certainly_subset_predicate(p1, sub_p) for sub_p in p2.predicates
+  ):
+    return True
+
+  if isinstance(p1, nnx.filterlib.All) and any(
+      _is_certainly_subset_predicate(sub_p, p2) for sub_p in p1.predicates
+  ):
+    return True
+
+  if (
+      isinstance(p1, nnx.filterlib.Not)
+      and isinstance(p2, nnx.filterlib.Not)
+      and _is_certainly_subset_predicate(p2.predicate, p1.predicate)
+  ):
+    return True
+
+  if isinstance(p2, nnx.filterlib.Not):
+    return _are_certainly_disjoint_predicates(
+        p1, p2.predicate
+    ) or _are_certainly_disjoint_predicates(p2.predicate, p1)
 
   return False
 
@@ -329,11 +409,67 @@ def is_filter_subset(
   return _is_certainly_subset_predicate(p1, p2)
 
 
+def _is_type_and_tag_predicate(
+    p: nnx.Predicate,  # pyrefly: ignore[missing-attribute]
+) -> bool:
+  """Returns True if `p` is built only from type, tag and catch-all filters."""
+  if isinstance(p, (nnx.filterlib.Any, nnx.filterlib.All)):
+    return all(_is_type_and_tag_predicate(sub_p) for sub_p in p.predicates)
+  if isinstance(p, nnx.filterlib.Not):
+    return _is_type_and_tag_predicate(p.predicate)
+  return isinstance(
+      p,
+      (
+          nnx.filterlib.OfType,
+          nnx.filterlib.WithTag,
+          nnx.filterlib.Everything,
+          nnx.filterlib.Nothing,
+      ),
+  )
+
+
+def is_type_and_tag_filter(f: nnx.filterlib.Filter) -> bool:
+  """Returns True if `f` selects variables only by their type and tag.
+
+  Such filters do not depend on variable paths, so they select the same
+  variables on a module and on any of its submodules, and their subset and
+  disjointness relations can be checked statically. Path-based filters (e.g.
+  `nnx.PathContains`) and custom callables do not qualify.
+
+  Args:
+    f: The filter to check.
+
+  Returns:
+    True if `f` is composed only of types, tags, `...`/`True`, `None`/`False`
+    and their `nnx.Any`, `nnx.All` and `nnx.Not` combinations.
+  """
+  return _is_type_and_tag_predicate(nnx.filterlib.to_predicate(f))
+
+
+def _exclude_filters(
+    base: nnx.filterlib.Filter, excluded: Sequence[nnx.filterlib.Filter]
+) -> nnx.filterlib.Filter:
+  """Returns `base` narrowed to exclude `excluded` filters."""
+  if not excluded:
+    return base
+  base_parts = (
+      base.predicates if isinstance(base, nnx.filterlib.All) else (base,)
+  )
+  return nnx.All(*base_parts, *(nnx.Not(f) for f in excluded))
+
+
 def merge_vectorized_axes(
     vectorized_axes_head: dict[nnx.filterlib.Filter, cx.Coordinate],
     vectorized_axes_tail: dict[nnx.filterlib.Filter, cx.Coordinate],
 ) -> dict[nnx.filterlib.Filter, cx.Coordinate]:
   """Returns merged vectorized axes with head specifying leading dimensions."""
+  if any(isinstance(f, bool) and f for f in vectorized_axes_head) or any(
+      isinstance(f, bool) and f for f in vectorized_axes_tail
+  ):
+    raise ValueError(
+        'Use `...` instead of `True` as the catch-all filter in '
+        'vectorized_axes.'
+    )
   head = vectorized_axes_head.copy()
   tail = vectorized_axes_tail.copy()
   head_ellipsis_axes = head.pop(..., cx.Scalar())
@@ -345,29 +481,42 @@ def merge_vectorized_axes(
   diff_head_keys = head_keys.difference(tail_keys)
   diff_tail_keys = tail_keys.difference(head_keys)
   merged = {k: cx.coords.compose(head[k], tail[k]) for k in common_keys}
-  diff_head = {
-      k: cx.coords.compose(head[k], tail_ellipsis_axes)
-      for k in diff_head_keys
-  }
-  diff_tail = {
-      k: cx.coords.compose(head_ellipsis_axes, tail[k])
-      for k in diff_tail_keys
-  }
-  if not all(
-      _are_certainly_disjoint_filters(k1, k2)
-      for k1, k2 in itertools.product(diff_head_keys, diff_tail_keys)
-  ):
-    potentially_overlapping = next(
-        (k1, k2)
-        for k1, k2 in itertools.product(diff_head_keys, diff_tail_keys)
-        if not _are_certainly_disjoint_filters(k1, k2)
+
+  # Allow subset containment between head and tail filters (e.g. refining
+  # SimulationVariable with a tagged Randomness filter) by splitting the
+  # broader filter into disjoint slices.
+  head_parent: dict[nnx.filterlib.Filter, nnx.filterlib.Filter] = {}
+  tail_parent: dict[nnx.filterlib.Filter, nnx.filterlib.Filter] = {}
+  head_children: dict[nnx.filterlib.Filter, list[nnx.filterlib.Filter]] = {}
+  tail_children: dict[nnx.filterlib.Filter, list[nnx.filterlib.Filter]] = {}
+  for kh, kt in itertools.product(diff_head_keys, diff_tail_keys):
+    if _are_certainly_disjoint_filters(kh, kt):
+      continue
+    if is_filter_subset(kh, kt) and kh not in head_parent:
+      head_parent[kh] = kt
+      tail_children.setdefault(kt, []).append(kh)
+    elif is_filter_subset(kt, kh) and kt not in tail_parent:
+      tail_parent[kt] = kh
+      head_children.setdefault(kh, []).append(kt)
+    else:
+      raise ValueError(
+          'Cannot merge vectorized axes with potentially overlapping filters: '
+          f'{kh!r} and {kt!r}.'
+      )
+
+  for kh in diff_head_keys:
+    tail_coord = (
+        tail[head_parent[kh]] if kh in head_parent else tail_ellipsis_axes
     )
-    raise ValueError(
-        'Cannot merge vectorized axes with potentially overlapping filters: '
-        f'{potentially_overlapping[0]!r} and {potentially_overlapping[1]!r}.'
+    key = _exclude_filters(kh, head_children.get(kh, ()))
+    merged[key] = cx.coords.compose(head[kh], tail_coord)
+  for kt in diff_tail_keys:
+    head_coord = (
+        head[tail_parent[kt]] if kt in tail_parent else head_ellipsis_axes
     )
-  merged.update(diff_head)
-  merged.update(diff_tail)
+    key = _exclude_filters(kt, tail_children.get(kt, ()))
+    merged[key] = cx.coords.compose(head_coord, tail[kt])
+
   combined_ellipsis = cx.coords.compose(
       head_ellipsis_axes, tail_ellipsis_axes
   )
@@ -440,6 +589,30 @@ def nest_state_in_axes(
       nnx.StateAxes({f: nested_axes_by_filter[f][i] for f in state_filters})
       for i in range(len(state_axes_to_nest))
   )
+
+
+def _reorder_field_or_field_struct(
+    field: cx.Field, axes: Sequence[cx.Coordinate]
+) -> cx.Field:
+  """Returns `field.order_as(*axes, ...)` for a field or its shape structure.
+
+  A field that holds `jax.ShapeDtypeStruct` placeholders instead of arrays, e.g.
+  in the dummy simulation state of `InferenceModel` before the actual state is
+  set, has no values to transpose. For such a field the same reordering is
+  evaluated abstractly, so that only its shape structure changes.
+
+  Args:
+    field: Field, or shape structure of a field, to reorder.
+    axes: Axes of `field` to move to the front, in this order.
+
+  Returns:
+    The reordered field or field shape structure.
+  """
+  reorder = lambda f: f.order_as(*axes, ...)
+  is_field_struct = any(
+      isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(field)
+  )
+  return jax.eval_shape(reorder, field) if is_field_struct else reorder(field)
 
 
 def vectorize_module_fn(
@@ -538,9 +711,34 @@ def vectorize_module_fn(
     map_vector_axes = vector_axes.copy()
     if ... not in map_vector_axes:
       map_vector_axes[...] = cx.Scalar()  # Replicate non-vectorized state.
+    coord = cx.coords.compose(*axes_seq)
+
+    # Coordax NamedArray trims leading positional dims inside vmap, so any
+    # mapped axes sitting behind unmapped axes must be moved to the front
+    # before untagging and restored afterwards (zero-op when already leading).
+    reordered: list[tuple[nnx.filterlib.Filter, cx.Coordinate]] = []
+    for f, f_coord in list(map_vector_axes.items()):
+      matched = tuple(ax for ax in f_coord.axes if ax in coord.axes)
+      if matched and f_coord.axes[: len(matched)] != matched:
+        rest = tuple(ax for ax in f_coord.axes if ax not in coord.axes)
+        map_vector_axes[f] = cx.coords.compose(*matched, *rest)
+        reordered.append((f, f_coord))
+
+    def _order_arg_mapped_first(tree):
+      def _order(x):
+        if not cx.is_field(x):
+          return x
+        matched = tuple(ax for ax in x.coordinate.axes if ax in coord.axes)
+        if matched and x.coordinate.axes[: len(matched)] != matched:
+          return x.order_as(*matched, ...)
+        return x
+
+      return jax.tree.map(_order, tree, is_leaf=cx.is_field)
+
+    ordered_args = [_order_arg_mapped_first(arg) for arg in args]
     nested_model_axes = state_in_axes_for_coord(map_vector_axes, axes_seq)
     nested_args_axes_list = [
-        field_utils.in_axes_for_coord(arg, axes_seq) for arg in args
+        field_utils.in_axes_for_coord(arg, axes_seq) for arg in ordered_args
     ]
     vmap_levels_axes = zip(
         reversed(nested_model_axes),
@@ -573,11 +771,38 @@ def vectorize_module_fn(
       untag_arrays = lambda x: untag_f(x) if cx.is_field(x) else x
       return jax.tree.map(untag_arrays, tree, is_leaf=cx.is_field)
 
-    coord = cx.coords.compose(*axes_seq)
-    untagged_args = [_untag_coord_in_any_order(arg, coord) for arg in args]
-    untag_module_state(module, coord, vector_axes, allow_non_vector_axes)
-    result = vmapped_fn(module, *untagged_args)
-    tag_module_state(module, coord, vector_axes, allow_non_vector_axes)
+    def _reorder_states(
+        target_coords: dict[nnx.filterlib.Filter, cx.Coordinate],
+    ):
+      if not target_coords:
+        return
+      for f, _, state in _state_slices_for_axes(module, map_vector_axes):
+        if f in target_coords:
+          axes = target_coords[f].axes
+
+          def _order(x, a=axes):
+            if not cx.is_field(x):
+              return x
+            return _reorder_field_or_field_struct(x, a)
+
+          nnx.update(module, jax.tree.map(_order, state, is_leaf=cx.is_field))
+
+    untagged_args = [
+        _untag_coord_in_any_order(arg, coord) for arg in ordered_args
+    ]
+    reordered_targets = {f: map_vector_axes[f] for f, _ in reordered}
+    reordered_orig = dict(reordered)
+    # Reordering and untagging mutate `module`, so both run inside the outer
+    # try: its finally restores dim order, the inner finally restores tags.
+    try:
+      _reorder_states(reordered_targets)
+      untag_module_state(module, coord, map_vector_axes, allow_non_vector_axes)
+      try:
+        result = vmapped_fn(module, *untagged_args)
+      finally:
+        tag_module_state(module, coord, map_vector_axes, allow_non_vector_axes)
+    finally:
+      _reorder_states(reordered_orig)
     if result is not None:
       result = cx.tag(result, coord)
 

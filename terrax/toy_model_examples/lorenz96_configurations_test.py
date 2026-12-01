@@ -26,6 +26,9 @@ import numpy as np
 from terrax.core import api
 from terrax.core import checkpointing
 from terrax.core import coordinates
+from terrax.core import module_utils
+from terrax.core import random_processes
+from terrax.core import typing
 from terrax.toy_model_examples import lorenz96
 from terrax.toy_model_examples import lorenz96_configurations as configs
 
@@ -275,6 +278,163 @@ class Lorenz96ConfigurationsTest(parameterized.TestCase):
           configs.epath, 'Path', side_effect=OSError('network unavailable')
       ):
         self.assertEqual(configs.checkpoint_path('present'), local_path)
+
+  def test_fractional_vectorization_lorenz96_end_to_end(self):
+    k_size = 12
+    core_filter = nnx.All(typing.Randomness, nnx.WithTag('core'))
+    op_filter = nnx.All(typing.Randomness, nnx.WithTag('operator'))
+
+    def _build_tagged():
+      m = configs.parameterized_model(
+          k_size=k_size,
+          hidden_size=8,
+          noise='temporal',
+          y_operator=True,
+          y_noise='temporal',
+          seed=0,
+      )
+      for p in m.parameterizations:
+        for rp in module_utils.retrieve_subclass_modules(
+            p, random_processes.RandomProcessModule
+        ):
+          rp.tag = 'core'
+          nnx.set_metadata(rp, only=typing.Randomness, tag='core')
+      for rp in module_utils.retrieve_subclass_modules(
+          m.operators['fast'], random_processes.RandomProcessModule
+      ):
+        rp.tag = 'operator'
+        nnx.set_metadata(rp, only=typing.Randomness, tag='operator')
+      return m
+
+    model = _build_tagged()
+    k_axis = model.k_axis
+    kj_axis = cx.coords.compose(k_axis, lorenz96.ring_axis(configs.J_SIZE, 'j'))
+    init_inputs = _slow_inputs(k_axis)
+
+    obs_draws = cx.SizedAxis('obs_draws', 4)
+    vmodel = model.to_vectorized(
+        {op_filter: obs_draws},
+        clone_all=True,
+        advance_vec_axes=obs_draws,
+        observe_vec_axes={'fast': obs_draws, ...: cx.Scalar()},
+        init_randomness_vec_axes={op_filter: obs_draws, ...: cx.Scalar()},
+    )
+    vmodel.assimilate(init_inputs)
+    vmodel.initialize_random_processes(cx.field(jax.random.key(42)))
+
+    queries = {'slow': {'x': k_axis}, 'fast': {'y': kj_axis}}
+    obs = vmodel.observe(queries)
+    self.assertEqual(obs['slow']['x'].dims, ('k',))
+    self.assertEqual(obs['fast']['y'].dims, ('obs_draws', 'k', 'j'))
+
+    inf_model = api.InferenceModel.from_model_api(vmodel)
+    st0 = inf_model.assimilate(init_inputs, rng=jax.random.key(42))
+    _, traj = api.unroll_from_advance(
+        inf_model,
+        st0,
+        queries,
+        timedelta=vmodel.timestep,
+        steps=3,
+        prepend_init=True,
+    )
+    self.assertEqual(traj['slow']['x'].dims, ('timedelta', 'k'))
+    self.assertEqual(
+        traj['fast']['y'].dims, ('timedelta', 'obs_draws', 'k', 'j')
+    )
+
+    # Install tagged TapeSampler on each process using vmodel.vector_axes +
+    # rp.tag and run an @nnx.jit CRPS gradient step over `(x, core_tape)`.
+    steps = 3
+    tape_axis = cx.SizedAxis('tape_idx', steps + 1)
+    rps = module_utils.retrieve_subclass_modules(
+        vmodel.vectorized_model, random_processes.RandomProcessModule
+    )
+    for rp, key in zip(rps, jax.random.split(jax.random.key(7), len(rps))):
+      rp_filter = nnx.All(typing.Randomness, nnx.WithTag(rp.tag))
+      rp_vec = next(
+          (
+              c
+              for f, c in vmodel.vector_axes.items()
+              if f != ... and module_utils.is_filter_subset(rp_filter, f)
+          ),
+          vmodel.vector_axes.get(..., cx.Scalar()),
+      )
+      for sname, base_s in list(rp.samplers.items()):
+        t_coord = cx.coords.compose(rp_vec, tape_axis, base_s.sample_coord)
+        t_field = cx.field(jax.random.normal(key, t_coord.shape), t_coord)
+        t_pos = cx.field(jnp.zeros(rp_vec.shape, jnp.int32), rp_vec)
+        rp.samplers[sname] = random_processes.TapeSampler(
+            base_s,
+            tape=t_field,
+            tape_axis=tape_axis,
+            tape_position=t_pos,
+            tag=rp.tag,
+        )
+
+    target_y = cx.field(jnp.zeros(kj_axis.shape), kj_axis)
+    x_filter = nnx.All(typing.Prognostic, nnx.PathContains('x'))
+    core_tape = nnx.All(random_processes.RandomnessTape, nnx.WithTag('core'))
+    diff_state = nnx.DiffState(0, (x_filter, core_tape))
+
+    def _loss(m: api.VectorizedModel) -> jax.Array:
+      random_processes.rewind_samplers(m.vectorized_model)
+      m.initialize_random_processes(cx.field(jax.random.key(99)))
+      total = jnp.array(0.0)
+      for _ in range(steps):
+        m.advance()
+        pred = m.observe({'fast': {'y': kj_axis}})['fast']['y'].untag(
+            'obs_draws'
+        )
+        crps = cx.cmap(
+            lambda e, t: jnp.mean(jnp.abs(e - t[None]), axis=0)
+            - 0.5 * jnp.mean(jnp.abs(e[:, None] - e[None, :]), axis=(0, 1))
+        )(pred, target_y)
+        total = total + jnp.mean(crps.data)
+      return total
+
+    @nnx.jit
+    def _step(m: api.VectorizedModel):
+      return nnx.value_and_grad(_loss, argnums=diff_state)(m)
+
+    loss_val, grads = _step(vmodel)
+    self.assertTrue(bool(jnp.isfinite(loss_val)))
+    for _, gvar in nnx.to_flat_state(grads):
+      self.assertNotIn('obs_draws', gvar.get_value().dims)
+
+    # Chained uniform -> fractional (member x obs_draws).
+    members = cx.SizedAxis('member', 2)
+    v_nested = (
+        _build_tagged()
+        .to_vectorized({typing.SimulationVariable: members})
+        .to_vectorized(
+            {op_filter: obs_draws},
+            advance_vec_axes=obs_draws,
+            observe_vec_axes={'fast': obs_draws, ...: cx.Scalar()},
+            init_randomness_vec_axes={op_filter: obs_draws, ...: cx.Scalar()},
+        )
+    )
+    td0 = init_inputs['slow']['x'].coordinate.axes[0]
+    m_inputs = {
+        'slow': {
+            'x': init_inputs['slow']['x'].broadcast_like(
+                cx.coords.compose(members, td0, k_axis)
+            ),
+            'time': init_inputs['slow']['time'].broadcast_like(
+                cx.coords.compose(members, td0)
+            ),
+        }
+    }
+    v_nested.assimilate(m_inputs)
+    v_nested.initialize_random_processes(
+        cx.field(jax.random.split(jax.random.key(3), members.size), members)
+    )
+    v_nested.advance()
+    obs_nested = v_nested.observe(queries)
+    self.assertEqual(obs_nested['slow']['x'].dims, ('member', 'k'))
+    self.assertEqual(
+        obs_nested['fast']['y'].dims, ('obs_draws', 'member', 'k', 'j')
+    )
+    del core_filter
 
 
 if __name__ == '__main__':

@@ -278,8 +278,10 @@ def ravel_data_from_nested_scans(
     timedelta = cx.coords.extract(coord, coordinates.TimeDelta)
     ravel_fn = lambda tree: jax.tree.map(lambda x: x.ravel(), tree)
     result = cx.cmap(ravel_fn)(field).tag(timedelta)
-    if result.coordinate != coord:
-      raise ValueError(f'Coordinate mismatch: {result.coordinate} vs {coord}')
+    if not cx.contains_dims(result.coordinate, coord):
+      raise ValueError(
+          f'Coordinate mismatch: {result.coordinate} does not contain {coord}'
+      )
     return result
 
   def _is_leaf(x):

@@ -523,6 +523,22 @@ class NestedScanExampleTest(parameterized.TestCase):
       np.testing.assert_array_equal(raveled['snapshots']['a'].data, expected_a)
       np.testing.assert_array_equal(raveled['snapshots']['b'].data, expected_b)
 
+  def test_ravel_data_preserves_extra_vectorization_axes(self):
+    obs_draws = cx.SizedAxis('obs_draws', 4)
+    k = cx.SizedAxis('k', 3)
+    td = coordinates.TimeDelta(np.arange(1, 5) * np.timedelta64(1, 'h'))
+    nested_field = cx.field(
+        jnp.ones((2, 2, 4, 3)),
+        cx.DummyAxis(None, 2),
+        cx.DummyAxis(None, 2),
+        obs_draws,
+        k,
+    )
+    outputs = {'fast': {'y': nested_field}}
+    outputs_spec = {'fast': {'y': cx.coords.compose(td, k)}}
+    raveled = scan_utils.ravel_data_from_nested_scans(outputs, outputs_spec)
+    self.assertEqual(raveled['fast']['y'].dims, ('timedelta', 'obs_draws', 'k'))
+
 
 if __name__ == '__main__':
   jax.config.parse_flags_with_absl()

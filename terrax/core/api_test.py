@@ -331,6 +331,7 @@ class ModelApiTest(parameterized.TestCase):
     with self.subTest('ambiguous_filter'):
       with self.assertRaisesRegex(ValueError, 'cannot identify vectorization'):
         v_model.vector_axis_for(nnx.All(typing.Prognostic, typing.Randomness))
+
   def test_raises_on_pytree_state_change(self):
     """Tests that ensure_unchanged_state_structure raise."""
     with self.subTest('assimilate_with_batched_input'):
@@ -928,6 +929,405 @@ class InferenceHelpersTest(parameterized.TestCase):
         dynamic_inputs=self.dynamic_inputs,
     )
     chex.assert_trees_all_close(actual_unroll, expected_unroll, atol=1e-5)
+
+
+@nnx.dataclass
+class MinimalStochasticObsModel(api.Model):
+  """Minimal model with a tagged core random process and noisy obs processes."""
+
+  x: cx.Coordinate
+  core_noise: random_processes.NormalUncorrelated
+  obs_noise: dict[str, random_processes.NormalUncorrelated]
+  state: typing.Prognostic = nnx.data(init=False)
+
+  def __post_init__(self):
+    self.state = typing.Prognostic(cx.field(jnp.zeros(self.x.shape), self.x))
+
+  @module_utils.ensure_unchanged_state_structure
+  def assimilate(self, inputs: typing.Observation) -> None:
+    self.state.set_value(inputs['state']['x'])
+
+  @module_utils.ensure_unchanged_state_structure
+  def advance(self) -> None:
+    self.state.set_value(
+        self.state.get_value() + self.core_noise.state_values()
+    )
+    self.core_noise.advance()
+    for rp in self.obs_noise.values():
+      rp.advance()
+
+  @module_utils.ensure_unchanged_state_structure
+  def observe(self, queries: typing.Queries) -> typing.Observation:
+    x = self.state.get_value()
+    result = {}
+    for key in queries:
+      if key == 'state':
+        result[key] = {'x': x}
+      elif key in self.obs_noise:
+        result[key] = {'y': x + self.obs_noise[key].state_values()}
+      else:
+        raise ValueError(f'Unknown query key: {key!r}')
+    return result
+
+  @property
+  def timestep(self) -> np.timedelta64:
+    return np.timedelta64(1, 'h')
+
+
+class FractionalVectorizationTest(parameterized.TestCase):
+  """Tests fractional vectorization and explicit per-method overrides."""
+
+  def setUp(self):
+    super().setUp()
+    self.x = cx.SizedAxis('x', 4)
+    self.core_filter = nnx.All(typing.Randomness, nnx.WithTag('core'))
+    self.obs_a_filter = nnx.All(typing.Randomness, nnx.WithTag('obs_a'))
+    self.obs_b_filter = nnx.All(typing.Randomness, nnx.WithTag('obs_b'))
+    self.init_inputs = {
+        'state': {'x': cx.field(jnp.array([0.2, -0.4, 0.6, -0.8]), self.x)}
+    }
+
+  def _make_model(self) -> MinimalStochasticObsModel:
+    return MinimalStochasticObsModel(
+        x=self.x,
+        core_noise=random_processes.NormalUncorrelated.construct(
+            coord=self.x, rngs=nnx.Rngs(0), tag='core'
+        ),
+        obs_noise={
+            'obs_a': random_processes.NormalUncorrelated.construct(
+                coord=self.x, rngs=nnx.Rngs(1), tag='obs_a'
+            ),
+            'obs_b': random_processes.NormalUncorrelated.construct(
+                coord=self.x, rngs=nnx.Rngs(2), tag='obs_b'
+            ),
+        },
+    )
+
+  def test_single_state_with_vectorized_observation_noise(self):
+    """Vectorizes one observation noise process while keeping state shared."""
+    obs_draws = cx.SizedAxis('obs_draws', 6)
+    model = self._make_model()
+    vmodel = model.to_vectorized(
+        {self.obs_a_filter: obs_draws},
+        clone_all=True,
+        advance_vec_axes=obs_draws,
+        observe_vec_axes={'obs_a': obs_draws, ...: cx.Scalar()},
+        init_randomness_vec_axes={
+            self.obs_a_filter: obs_draws,
+            ...: cx.Scalar(),
+        },
+    )
+    vmodel.assimilate(self.init_inputs)
+    vmodel.initialize_random_processes(cx.field(jax.random.key(0)))
+
+    queries = {
+        'state': {'x': self.x},
+        'obs_a': {'y': self.x},
+        'obs_b': {'y': self.x},
+    }
+    obs0 = vmodel.observe(queries)
+    self.assertEqual(obs0['state']['x'].coordinate, self.x)
+    self.assertEqual(
+        obs0['obs_a']['y'].coordinate, cx.coords.compose(obs_draws, self.x)
+    )
+    self.assertEqual(obs0['obs_b']['y'].coordinate, self.x)
+    self.assertTrue(
+        bool(jnp.all(jnp.std(obs0['obs_a']['y'].data, axis=0) > 1e-3))
+    )
+
+    vmodel.advance()
+    obs1 = vmodel.observe(queries)
+    self.assertFalse(
+        np.allclose(obs0['obs_a']['y'].data, obs1['obs_a']['y'].data)
+    )
+    self.assertEqual(obs1['state']['x'].coordinate, self.x)
+    self.assertEqual(
+        obs1['obs_a']['y'].coordinate, cx.coords.compose(obs_draws, self.x)
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='single_call', mode='single'),
+      dict(testcase_name='uniform_then_fractional', mode='u_to_f'),
+      dict(testcase_name='fractional_then_uniform', mode='f_to_u'),
+  )
+  def test_chained_uniform_and_fractional_vectorization(self, mode: str):
+    """Combines an ensemble axis on state with extra draws on one operator."""
+    members = cx.SizedAxis('member', 3)
+    obs_draws = cx.SizedAxis('obs_draws', 5)
+    m_obs = cx.coords.compose(members, obs_draws)
+    model = self._make_model()
+
+    if mode == 'single':
+      vmodel = model.to_vectorized(
+          {
+              typing.Prognostic: members,
+              self.core_filter: members,
+              self.obs_a_filter: m_obs,
+              self.obs_b_filter: members,
+          },
+          advance_vec_axes=m_obs,
+          observe_vec_axes={'obs_a': m_obs, ...: members},
+          init_randomness_vec_axes={self.obs_a_filter: m_obs, ...: members},
+      )
+      expected_obs_a_coord = cx.coords.compose(members, obs_draws, self.x)
+    elif mode == 'u_to_f':
+      vmodel = model.to_vectorized({typing.SimulationVariable: members})
+      vmodel = vmodel.to_vectorized(
+          {self.obs_a_filter: obs_draws},
+          advance_vec_axes=obs_draws,
+          observe_vec_axes={'obs_a': obs_draws, ...: cx.Scalar()},
+          init_randomness_vec_axes={
+              self.obs_a_filter: obs_draws,
+              ...: cx.Scalar(),
+          },
+      )
+      expected_obs_a_coord = cx.coords.compose(obs_draws, members, self.x)
+    else:
+      v1 = model.to_vectorized(
+          {self.obs_a_filter: obs_draws},
+          advance_vec_axes=obs_draws,
+          observe_vec_axes={'obs_a': obs_draws, ...: cx.Scalar()},
+          init_randomness_vec_axes={
+              self.obs_a_filter: obs_draws,
+              ...: cx.Scalar(),
+          },
+      )
+      vmodel = v1.to_vectorized(
+          {typing.SimulationVariable: members},
+          advance_vec_axes=members,
+          observe_vec_axes=members,
+          init_randomness_vec_axes=members,
+      )
+      expected_obs_a_coord = cx.coords.compose(members, obs_draws, self.x)
+
+    member_inputs = {
+        'state': {
+            'x': self.init_inputs['state']['x'].broadcast_like(
+                cx.coords.compose(members, self.x)
+            )
+        }
+    }
+    member_rng = cx.field(
+        jax.random.split(jax.random.key(1), members.size), members
+    )
+    vmodel.assimilate(member_inputs)
+    vmodel.initialize_random_processes(member_rng)
+    vmodel.advance()
+
+    obs = vmodel.observe({'state': {'x': self.x}, 'obs_a': {'y': self.x}})
+    self.assertEqual(
+        obs['state']['x'].coordinate, cx.coords.compose(members, self.x)
+    )
+    self.assertEqual(obs['obs_a']['y'].coordinate, expected_obs_a_coord)
+    obs_axis = obs['obs_a']['y'].dims.index('obs_draws')
+    self.assertGreater(
+        float(jnp.std(obs['obs_a']['y'].data, axis=obs_axis).mean()), 1e-3
+    )
+
+  def test_multiple_operators_and_inference_unroll(self):
+    """Chains two fractional operators on top of an ensemble and unrolls."""
+    members = cx.SizedAxis('member', 2)
+    draws_a = cx.SizedAxis('draws_a', 3)
+    draws_b = cx.SizedAxis('draws_b', 4)
+
+    vmodel = (
+        self._make_model()
+        .to_vectorized({typing.SimulationVariable: members})
+        .to_vectorized(
+            {self.obs_a_filter: draws_a},
+            advance_vec_axes=draws_a,
+            observe_vec_axes={'obs_a': draws_a, ...: cx.Scalar()},
+            init_randomness_vec_axes={
+                self.obs_a_filter: draws_a,
+                ...: cx.Scalar(),
+            },
+        )
+        .to_vectorized(
+            {self.obs_b_filter: draws_b},
+            advance_vec_axes=draws_b,
+            observe_vec_axes={'obs_b': draws_b, ...: cx.Scalar()},
+            init_randomness_vec_axes={
+                self.obs_b_filter: draws_b,
+                ...: cx.Scalar(),
+            },
+        )
+    )
+
+    inf_model = api.InferenceModel.from_model_api(vmodel)
+    member_inputs = {
+        'state': {
+            'x': self.init_inputs['state']['x'].broadcast_like(
+                cx.coords.compose(members, self.x)
+            )
+        }
+    }
+    init_state = inf_model.assimilate(member_inputs, rng=jax.random.key(19))
+    queries = {
+        'state': {'x': self.x},
+        'obs_a': {'y': self.x},
+        'obs_b': {'y': self.x},
+    }
+    _, traj = api.unroll_from_advance(
+        inf_model,
+        initial_state=init_state,
+        queries=queries,
+        timedelta=vmodel.timestep,
+        steps=3,
+        prepend_init=True,
+    )
+    self.assertEqual(traj['state']['x'].dims, ('timedelta', 'member', 'x'))
+    self.assertEqual(
+        traj['obs_a']['y'].dims, ('timedelta', 'draws_a', 'member', 'x')
+    )
+    self.assertEqual(
+        traj['obs_b']['y'].dims, ('timedelta', 'draws_b', 'member', 'x')
+    )
+
+  def test_guardrails_and_validation(self):
+    """Tests common fractional-vectorization misspecification errors."""
+    obs_draws = cx.SizedAxis('obs_draws', 4)
+    members = cx.SizedAxis('member', 3)
+
+    with self.subTest('overlapping_filters_in_single_spec'):
+      with self.assertRaisesRegex(ValueError, 'matches multiple filters'):
+        self._make_model().to_vectorized({
+            typing.Randomness: members,
+            self.obs_a_filter: obs_draws,
+        })
+
+    with self.subTest('missing_explicit_overrides_on_fractional_model'):
+      vmodel = self._make_model().to_vectorized({self.obs_a_filter: obs_draws})
+      with self.assertRaisesRegex(ValueError, 'advance_vec_axes'):
+        vmodel.advance()
+      with self.assertRaisesRegex(ValueError, 'observe_vec_axes'):
+        vmodel.observe({'obs_a': {'y': self.x}})
+      with self.assertRaisesRegex(ValueError, 'partially overlaps'):
+        vmodel.initialize_random_processes(cx.field(jax.random.key(0)))
+
+    with self.subTest('omitting_existing_override_on_chained_to_vectorized'):
+      v1 = self._make_model().to_vectorized(
+          {self.obs_a_filter: obs_draws},
+          advance_vec_axes=obs_draws,
+          observe_vec_axes={'obs_a': obs_draws, ...: cx.Scalar()},
+          init_randomness_vec_axes={
+              self.obs_a_filter: obs_draws,
+              ...: cx.Scalar(),
+          },
+      )
+      with self.assertRaisesRegex(ValueError, 'advance_vec_axes'):
+        v1.to_vectorized({typing.SimulationVariable: members})
+
+    with self.subTest('stray_vectorization_dims_in_args_or_rng'):
+      vmodel = self._make_model().to_vectorized(
+          {self.obs_a_filter: obs_draws},
+          advance_vec_axes=obs_draws,
+          observe_vec_axes={'obs_a': obs_draws, ...: cx.Scalar()},
+          init_randomness_vec_axes={
+              self.obs_a_filter: obs_draws,
+              ...: cx.Scalar(),
+          },
+      )
+      bad_inputs = {
+          'state': {
+              'x': self.init_inputs['state']['x'].broadcast_like(
+                  cx.coords.compose(obs_draws, self.x)
+              )
+          }
+      }
+      with self.assertRaisesRegex(ValueError, 'stray vectorization dims'):
+        vmodel.assimilate(bad_inputs)
+      bad_rng = cx.field(
+          jax.random.split(jax.random.key(0), obs_draws.size), obs_draws
+      )
+      with self.assertRaisesRegex(ValueError, 'axes not in'):
+        vmodel.initialize_random_processes(bad_rng)
+
+    with self.subTest('uncovered_query_key_and_unknown_override_axis'):
+      v1 = self._make_model().to_vectorized(
+          {self.obs_a_filter: obs_draws},
+          observe_vec_axes={'obs_a': obs_draws},
+      )
+      with self.assertRaisesRegex(ValueError, 'not covered'):
+        v1.observe({'state': {'x': self.x}})
+      with self.assertRaisesRegex(ValueError, 'unknown axis'):
+        self._make_model().to_vectorized(
+            {self.obs_a_filter: obs_draws},
+            advance_vec_axes=members,
+        )
+
+    with self.subTest('intrinsic_dim_collision_and_conflicting_chained_axis'):
+      with self.assertRaisesRegex(ValueError, 'collides with intrinsic'):
+        self._make_model().to_vectorized(
+            {self.obs_a_filter: cx.SizedAxis('x', 2)}
+        )
+      v1 = self._make_model().to_vectorized({self.obs_a_filter: obs_draws})
+      with self.assertRaisesRegex(ValueError, 'Conflicting vectorization axis'):
+        v1.to_vectorized({typing.Prognostic: cx.SizedAxis('obs_draws', 9)})
+
+    with self.subTest('path_callable_and_true_filter_keys_are_rejected'):
+      path_filter = nnx.All(typing.Randomness, nnx.PathContains('obs_a'))
+      for bad_filter in [
+          nnx.PathContains('obs_a'),
+          path_filter,
+          lambda path, x: 'obs_a' in path,
+      ]:
+        with self.assertRaisesRegex(ValueError, '`vectorization_specs` keys'):
+          self._make_model().to_vectorized({bad_filter: obs_draws})
+      with self.assertRaisesRegex(
+          ValueError, '`init_randomness_vec_axes` keys'
+      ):
+        self._make_model().to_vectorized(
+            {self.obs_a_filter: obs_draws},
+            init_randomness_vec_axes={path_filter: obs_draws, ...: cx.Scalar()},
+        )
+      with self.assertRaisesRegex(ValueError, 'instead of `True`'):
+        self._make_model().to_vectorized({True: obs_draws})
+
+    with self.subTest('validate_filter_matches_opt_in'):
+      typo = nnx.All(typing.Randomness, nnx.WithTag('obs_typo'))
+      # Default does not raise on unmatched filters.
+      self._make_model().to_vectorized({typo: obs_draws})
+      with self.assertRaisesRegex(ValueError, 'matched no variables'):
+        self._make_model().to_vectorized(
+            {typo: obs_draws}, validate_filter_matches=True
+        )
+      with self.assertRaisesRegex(ValueError, 'matched no `Randomness`'):
+        self._make_model().to_vectorized(
+            {self.obs_a_filter: obs_draws},
+            init_randomness_vec_axes={typo: obs_draws, ...: cx.Scalar()},
+            validate_filter_matches=True,
+        )
+
+  def test_jit_and_scan(self):
+    """Runs a fractional vectorized model inside `nnx.jit` and `nnx.scan`."""
+    obs_draws = cx.SizedAxis('obs_draws', 4)
+    vmodel = self._make_model().to_vectorized(
+        {self.obs_a_filter: obs_draws},
+        advance_vec_axes=obs_draws,
+        observe_vec_axes={'obs_a': obs_draws, ...: cx.Scalar()},
+        init_randomness_vec_axes={
+            self.obs_a_filter: obs_draws,
+            ...: cx.Scalar(),
+        },
+    )
+    vmodel.assimilate(self.init_inputs)
+    vmodel.initialize_random_processes(cx.field(jax.random.key(31)))
+
+    @nnx.jit
+    def rollout_scan(m: api.VectorizedModel):
+      def body(m_inner):
+        m_inner.advance()
+        obs = m_inner.observe({'state': {'x': self.x}, 'obs_a': {'y': self.x}})
+        return obs['state']['x'], obs['obs_a']['y']
+
+      scan_axes = nnx.StateAxes(
+          {typing.SimulationVariable: nnx.Carry, ...: None}
+      )
+      return nnx.scan(body, in_axes=(scan_axes,), out_axes=0, length=3)(m)
+
+    xs, ys = rollout_scan(vmodel)
+    self.assertEqual(xs.shape, (3, 4))
+    self.assertEqual(ys.shape, (3, 4, 4))
 
 
 if __name__ == '__main__':

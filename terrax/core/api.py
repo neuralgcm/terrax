@@ -16,9 +16,10 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import functools
+import types
 from typing import Any, Callable
 
 import coordax as cx
@@ -113,9 +114,25 @@ class Model(nnx.Module, abc.ABC):
       vectorization_specs: dict[nnx.filterlib.Filter, cx.Coordinate],
       *,
       clone_all: bool = False,
+      validate_filter_matches: bool = False,
+      assimilate_vec_axes: cx.Coordinate | None = None,
+      advance_vec_axes: cx.Coordinate | None = None,
+      observe_vec_axes: ObserveVecAxes | None = None,
+      init_randomness_vec_axes: InitRandomnessVecAxes | None = None,
+      dynamic_inputs_vec_axes: cx.Coordinate | None = None,
+      diagnostics_vec_axes: cx.Coordinate | None = None,
   ) -> VectorizedModel:
     return VectorizedModel.from_model_with_vectorization(
-        self, vectorization_specs, clone_all=clone_all
+        self,
+        vectorization_specs,
+        clone_all=clone_all,
+        validate_filter_matches=validate_filter_matches,
+        assimilate_vec_axes=assimilate_vec_axes,
+        advance_vec_axes=advance_vec_axes,
+        observe_vec_axes=observe_vec_axes,
+        init_randomness_vec_axes=init_randomness_vec_axes,
+        dynamic_inputs_vec_axes=dynamic_inputs_vec_axes,
+        diagnostics_vec_axes=diagnostics_vec_axes,
     )
 
   @property
@@ -238,8 +255,8 @@ class Model(nnx.Module, abc.ABC):
         instances) to apply to `Mesh` nodes in `config` before building. If
         `None`, builds `config` with its existing `Mesh` configuration.
       attrs_to_update: `Mesh` attribute names to copy from `mesh` into `config`
-        when `mesh` is provided. Defaults to `('spmd_mesh',)`, which updates
-        the device mesh while preserving partition schemas defined in `config`.
+        when `mesh` is provided. Defaults to `('spmd_mesh',)`, which updates the
+        device mesh while preserving partition schemas defined in `config`.
       eager: If `True`, builds and shards the model eagerly instead of inside
         `nnx.jit`. Useful when model initialization performs host-side NumPy or
         Python operations on JAX arrays that are incompatible with JIT tracing.
@@ -280,13 +297,327 @@ class Model(nnx.Module, abc.ABC):
     super().__init_subclass__(pytree=False, **kwargs)
 
 
+ObserveVecAxes = (
+    cx.Coordinate | Mapping[str | types.EllipsisType, cx.Coordinate]
+)
+InitRandomnessVecAxes = (
+    cx.Coordinate | Mapping[nnx.filterlib.Filter, cx.Coordinate]
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _MethodVecAxes:
+  """Normalized, hashable per-method vectorization overrides."""
+
+  assimilate: cx.Coordinate | None = None
+  advance: cx.Coordinate | None = None
+  observe: tuple[tuple[str | types.EllipsisType, cx.Coordinate], ...] | None = (
+      None
+  )
+  init_randomness: (
+      tuple[tuple[nnx.filterlib.Filter, cx.Coordinate], ...] | None
+  ) = None
+  dynamic_inputs: cx.Coordinate | None = None
+  diagnostics: cx.Coordinate | None = None
+
+
+def _merge_key_vec_axes(
+    head: Mapping[Any, cx.Coordinate],
+    tail: Mapping[Any, cx.Coordinate],
+) -> dict[Any, cx.Coordinate]:
+  """Prepends `head` axes onto `tail` axes key-by-key using `...` fallbacks."""
+  h_def, t_def = head.get(...), tail.get(...)
+  merged: dict[Any, cx.Coordinate] = {}
+  for key in dict.fromkeys((*head, *tail)):
+    if key is ...:
+      continue
+    h, t = head.get(key, h_def), tail.get(key, t_def)
+    if h is None or t is None:
+      missing_in = 'new' if h is None else 'earlier'
+      raise ValueError(
+          f'Key {key!r} is missing from the {missing_in} override when '
+          f'composing {dict(head)!r} on top of {dict(tail)!r}.'
+      )
+    merged[key] = cx.coords.compose(h, t)
+  if h_def is not None and t_def is not None:
+    merged[...] = cx.coords.compose(h_def, t_def)
+  return merged
+
+
+def _compose_method_vec_axes(
+    model: Model | VectorizedModel,
+    new_overrides: Mapping[str, Any],
+) -> _MethodVecAxes:
+  """Composes all per-method overrides incrementally on `model`."""
+  is_vec = isinstance(model, VectorizedModel)
+  # pylint: disable=protected-access
+  prev = model._method_vec_axes if is_vec else _MethodVecAxes()
+  default_filter = {
+      'assimilate': typing.Prognostic,
+      'advance': typing.Prognostic,
+      'observe': typing.Prognostic,
+      'init_randomness': typing.Randomness,
+      'dynamic_inputs': typing.DynamicInput,
+      'diagnostics': typing.Diagnostic,
+  }
+  composed: dict[str, Any] = {}
+  for name, state_filter in default_filter.items():
+    new_val = new_overrides[name]
+    prev_val = getattr(prev, name)
+    if prev_val is None and new_val is None:
+      composed[name] = None
+      continue
+    if prev_val is not None and new_val is None:
+      raise ValueError(
+          f'Chaining `to_vectorized` on a model that sets `{name}_vec_axes` '
+          f'requires passing the incremental `{name}_vec_axes` added by this '
+          'call explicitly (pass `cx.Scalar()` only if this call adds no axes '
+          'for this method).'
+      )
+    if prev_val is not None:
+      base = prev_val
+    elif isinstance(model, VectorizedModel):
+      try:
+        base = model.vector_axis_for(state_filter)
+      except ValueError as e:
+        raise ValueError(
+            f'Cannot infer existing `{name}_vec_axes` from the previous '
+            f'`to_vectorized` call ({e}); set `{name}_vec_axes` on the call '
+            'that introduced the fractional axis.'
+        ) from e
+    else:
+      base = cx.Scalar()
+    if name not in ('observe', 'init_randomness'):
+      composed[name] = cx.coords.compose(new_val, base)
+      continue
+    is_coord = isinstance(new_val, cx.Coordinate)
+    head: dict[Any, cx.Coordinate] = (
+        {...: new_val} if is_coord else dict(new_val)
+    )
+    tail: dict[Any, cx.Coordinate] = (
+        dict(base) if isinstance(base, tuple) else {...: base}
+    )
+    if name == 'init_randomness':
+      merged = module_utils.merge_vectorized_axes(head, tail)
+      if is_coord and ... not in tail:
+        merged.pop(..., None)
+    else:
+      merged = _merge_key_vec_axes(head, tail)
+    composed[name] = tuple(merged.items())
+  # pylint: enable=protected-access
+  return _MethodVecAxes(**composed)
+
+
+def _all_coord_axes(
+    axes_map: Mapping[Any, cx.Coordinate],
+) -> set[cx.Coordinate]:
+  """Returns the set of all 1D axes across values of `axes_map`."""
+  result: set[cx.Coordinate] = set()
+  for coord in axes_map.values():
+    result.update(coord.axes)
+  return result
+
+
+def _validate_filter_keys(
+    filters: Mapping[nnx.filterlib.Filter, cx.Coordinate], *, arg_name: str
+) -> None:
+  """Raises if a filter key is `True` or not a type/tag filter."""
+  for f in filters:
+    if isinstance(f, bool) and f:
+      raise ValueError(
+          f'Use `...` instead of `True` as the catch-all key in `{arg_name}`.'
+      )
+    if not module_utils.is_type_and_tag_filter(f):
+      raise ValueError(
+          f'`{arg_name}` keys must select variables by type and tag (combined'
+          f' with `nnx.Any`, `nnx.All`, `nnx.Not` or `...`), but got {f!r}.'
+          ' Path-based filters such as `nnx.PathContains` and custom callables'
+          ' are not supported; tag the variables and use e.g.'
+          ' `nnx.All(typing.Randomness, nnx.WithTag(tag))` instead.'
+      )
+
+
+def _validate_vectorization_and_overrides(
+    model: Model,
+    new_specs: Mapping[nnx.filterlib.Filter, cx.Coordinate],
+    prev_axes: Mapping[nnx.filterlib.Filter, cx.Coordinate],
+    merged_axes: Mapping[nnx.filterlib.Filter, cx.Coordinate],
+    method_vec_axes: _MethodVecAxes,
+) -> None:
+  """Validates vectorization axes consistency, intrinsic dims, and overrides."""
+  prev_by_dim = {
+      ax.dims[0]: ax
+      for ax in _all_coord_axes(prev_axes)
+      if ax.dims[0] is not None
+  }
+  seen_new: dict[str, cx.Coordinate] = {}
+  for coord in new_specs.values():
+    for ax in coord.axes:
+      dim = ax.dims[0]
+      if dim is None:
+        raise ValueError(f'Vectorization axes must be labeled, got {ax!r}.')
+      existing = prev_by_dim.get(dim, seen_new.get(dim))
+      if existing is not None and existing != ax:
+        raise ValueError(
+            f'Conflicting vectorization axis for dim {dim!r}: '
+            f'{ax!r} vs {existing!r}.'
+        )
+      seen_new[dim] = ax
+
+  for leaf in jax.tree.leaves(nnx.state(model), is_leaf=cx.is_field):
+    if cx.is_field(leaf):
+      for dim in leaf.dims:
+        if dim is not None and dim not in prev_by_dim and dim in seen_new:
+          raise ValueError(
+              f'Vectorization axis dim {dim!r} collides with intrinsic model '
+              'state dimension.'
+          )
+
+  valid_axes = _all_coord_axes(merged_axes)
+  for field in dataclasses.fields(_MethodVecAxes):
+    val = getattr(method_vec_axes, field.name)
+    if val is None:
+      continue
+    coords = (val,) if isinstance(val, cx.Coordinate) else (c for _, c in val)
+    for coord in coords:
+      unknown = [ax for ax in coord.axes if ax not in valid_axes]
+      if unknown:
+        raise ValueError(
+            f'`{field.name}_vec_axes` contains unknown axis {unknown!r} '
+            f'(valid: {valid_axes!r}).'
+        )
+
+
+def _validate_arg_vector_axes(
+    arg: Any,
+    allowed_coord: cx.Coordinate,
+    vector_axes: Mapping[nnx.filterlib.Filter, cx.Coordinate],
+    context: str,
+) -> None:
+  """Rejects stray model vectorization dims on call arguments."""
+  all_dims = {
+      ax.dims[0]
+      for ax in _all_coord_axes(vector_axes)
+      if ax.dims[0] is not None
+  }
+  forbidden = all_dims - {
+      ax.dims[0] for ax in allowed_coord.axes if ax.dims[0] is not None
+  }
+  if not forbidden:
+    return
+  for leaf in jax.tree.leaves(arg, is_leaf=cx.is_field):
+    if cx.is_field(leaf):
+      stray = [d for d in leaf.dims if d in forbidden]
+      if stray:
+        raise ValueError(
+            f'{context} contains stray vectorization dims {stray} '
+            f'(allowed: {allowed_coord!r}).'
+        )
+
+
+def _observe_with_axis_map(
+    vmodel: VectorizedModel,
+    queries: typing.Queries,
+    observe_axes: Mapping[str | types.EllipsisType, cx.Coordinate],
+) -> typing.Observation:
+  """Groups `queries` by `observe_axes` and observes each group."""
+  grouped: dict[cx.Coordinate, typing.Queries] = {}
+  for key, query in queries.items():
+    coord = observe_axes.get(key, observe_axes.get(...))
+    if coord is None:
+      raise ValueError(
+          f'Query key {key!r} is not covered by `observe_vec_axes` '
+          f'{dict(observe_axes)!r}.'
+      )
+    _validate_arg_vector_axes(
+        query, coord, vmodel.vector_axes, context=f'query[{key!r}]'
+    )
+    grouped.setdefault(coord, {})[key] = query
+
+  results: typing.Observation = {}
+  for group_coord, group_queries in grouped.items():
+    obs = vmodel.run_vectorized(
+        lambda m, q: m.observe(q), group_coord, group_queries
+    )
+    results.update(obs)
+  return {k: results[k] for k in queries}
+
+
+def _initialize_random_processes_by_spec(
+    model: Model,
+    vector_axes: dict[nnx.filterlib.Filter, cx.Coordinate],
+    init_spec: Mapping[nnx.filterlib.Filter, cx.Coordinate],
+    rng: cx.Field,
+) -> None:
+  """Initializes each `RandomProcessModule` along its `init_spec` axes."""
+  rp_modules = module_utils.retrieve_subclass_modules(
+      model, random_processes.RandomProcessModule
+  )
+  if not rp_modules:
+    return
+
+  specific = [
+      (nnx.filterlib.to_predicate(f), c)
+      for f, c in init_spec.items()
+      if f is not ...
+  ]
+  catchall = init_spec.get(...)
+  rng_axes = set(rng.coordinate.axes)
+  rp_coords: list[cx.Coordinate] = []
+
+  for rp in rp_modules:
+    matched: set[cx.Coordinate] = set()
+    for path, var in nnx.to_flat_state(nnx.state(rp, typing.Randomness)):
+      hits = [c for pred, c in specific if pred(path, var)]
+      coord = hits[0] if len(hits) == 1 else (catchall if not hits else None)
+      if coord is None:
+        raise ValueError(
+            f'Randomness at {path!r} must match exactly one entry in '
+            f'init_randomness_vec_axes={dict(init_spec)!r}.'
+        )
+      matched.add(coord)
+    if len(matched) > 1:
+      raise ValueError(
+          f'{type(rp).__name__} matched conflicting coordinates: {matched!r}.'
+      )
+    rp_coord = next(iter(matched), catchall or cx.Scalar())
+    if rng_axes - set(rp_coord.axes):
+      raise ValueError(
+          f'rng coordinate {rng.coordinate} has axes not in '
+          f'{type(rp).__name__} init axes {rp_coord}.'
+      )
+    rp_coords.append(rp_coord)
+
+  module_rngs = cx.cmap(lambda k: tuple(jax.random.split(k, len(rp_modules))))(
+      rng
+  )
+  for rp, rp_coord, rp_rng in zip(rp_modules, rp_coords, module_rngs):
+    missing = tuple(ax for ax in rp_coord.axes if ax not in rng_axes)
+    if missing:
+      missing_coord = cx.coords.compose(*missing)
+      rp_rng = cx.cmap(
+          lambda k, shape=missing_coord.shape: jax.random.split(k, shape),
+          out_axes=(*rp_rng.dims, ...),
+      )(rp_rng).tag(missing_coord)
+    sample_fn = module_utils.vectorize_module_fn(
+        lambda m, key: m.unconditional_sample(key),
+        vector_axes,
+        rp_coord,
+        mesh=model.mesh,
+    )
+    sample_fn(rp, rp_rng)
+
+
 @nnx.dataclass
 class VectorizedModel(Model):
   """A wrapper for a vectorized model."""
 
   vectorized_model: Model
-  _vector_axes: list[tuple[nnx.filterlib.Filter, cx.Coordinate]] = nnx.static(
-      default_factory=lambda: [], init=False
+  _vector_axes: tuple[tuple[nnx.filterlib.Filter, cx.Coordinate], ...] = (
+      nnx.static(default=(), init=False)
+  )
+  _method_vec_axes: _MethodVecAxes = nnx.static(
+      default_factory=_MethodVecAxes, init=False
   )
 
   @classmethod
@@ -296,24 +627,66 @@ class VectorizedModel(Model):
       vectorization_specs: dict[nnx.filterlib.Filter, cx.Coordinate],
       *,
       clone_all: bool = False,
+      validate_filter_matches: bool = False,
+      assimilate_vec_axes: cx.Coordinate | None = None,
+      advance_vec_axes: cx.Coordinate | None = None,
+      observe_vec_axes: ObserveVecAxes | None = None,
+      init_randomness_vec_axes: InitRandomnessVecAxes | None = None,
+      dynamic_inputs_vec_axes: cx.Coordinate | None = None,
+      diagnostics_vec_axes: cx.Coordinate | None = None,
   ) -> VectorizedModel:
     """Returns a vectorized model with the given vectorization specs.
+
+    All `*_vec_axes` overrides specify the incremental axes added by this call
+    (prepended to existing axes when chaining on a `VectorizedModel`). Once an
+    override is set on a model, subsequent chained `to_vectorized` calls must
+    pass that override explicitly.
 
     Args:
       model: Model or VectorizedModel to vectorize.
       vectorization_specs: Mapping from NNX filters to vectorization axes.
+        Filters must select variables by type and tag, e.g. `typing.Prognostic`
+        or `nnx.All(typing.Randomness, nnx.WithTag('operator'))`, or `...` for
+        the catch-all remainder; `True`, path-based filters such as
+        `nnx.PathContains`, and custom callables are rejected.
       clone_all: If True, clone the entire model before vectorizing so
-        non-vectorized variables and containers are not aliased with `model`.
-        If False (default), only vectorized variables are cloned.
+        non-vectorized variables and containers are not aliased with `model`. If
+        False (default), only vectorized variables are cloned.
+      validate_filter_matches: If True, raise a `ValueError` if any non-`...`
+        filter in `vectorization_specs` (or in a mapping
+        `init_randomness_vec_axes`) matches no variables on `model`.
+      assimilate_vec_axes: Optional explicit incremental vectorization axes for
+        `assimilate`.
+      advance_vec_axes: Optional explicit incremental vectorization axes for
+        `advance`.
+      observe_vec_axes: Optional explicit incremental vectorization axes for
+        `observe`, as either a `cx.Coordinate` or `{query_key | ...:
+        cx.Coordinate}`.
+      init_randomness_vec_axes: Optional explicit incremental vectorization axes
+        for `initialize_random_processes`, as a `cx.Coordinate` or `{filter |
+        ...: cx.Coordinate}`. Filters must select variables by type and tag,
+        same as in `vectorization_specs`.
+      dynamic_inputs_vec_axes: Optional explicit incremental vectorization axes
+        for `update_dynamic_inputs`.
+      diagnostics_vec_axes: Optional explicit incremental vectorization axes for
+        `reset_diagnostic_state` and `diagnostic_values`.
 
     Returns:
       A `VectorizedModel` wrapping the vectorized model.
     """
+    _validate_filter_keys(vectorization_specs, arg_name='vectorization_specs')
+    if isinstance(init_randomness_vec_axes, Mapping):
+      _validate_filter_keys(
+          init_randomness_vec_axes, arg_name='init_randomness_vec_axes'
+      )
     if isinstance(model, VectorizedModel):
-      v_axes = model.vector_axes
-      v_axes = module_utils.merge_vectorized_axes(vectorization_specs, v_axes)
+      prev_axes = model.vector_axes
+      v_axes = module_utils.merge_vectorized_axes(
+          vectorization_specs, prev_axes
+      )
       model_to_vectorize = model.vectorized_model
     elif isinstance(model, Model):
+      prev_axes = {}
       v_axes = vectorization_specs
       model_to_vectorize = model
     else:
@@ -321,18 +694,60 @@ class VectorizedModel(Model):
           f'Model type must be Model or VectorizedModel, got: {type(model)}'
       )
 
+    method_vec_axes = _compose_method_vec_axes(
+        model,
+        {
+            'assimilate': assimilate_vec_axes,
+            'advance': advance_vec_axes,
+            'observe': observe_vec_axes,
+            'init_randomness': init_randomness_vec_axes,
+            'dynamic_inputs': dynamic_inputs_vec_axes,
+            'diagnostics': diagnostics_vec_axes,
+        },
+    )
+    _validate_vectorization_and_overrides(
+        model_to_vectorize,
+        vectorization_specs,
+        prev_axes,
+        v_axes,
+        method_vec_axes,
+    )
+    if validate_filter_matches and isinstance(
+        init_randomness_vec_axes, Mapping
+    ):
+      rand_state = nnx.state(model_to_vectorize, typing.Randomness)
+      unmatched_init = [
+          f
+          for f in init_randomness_vec_axes
+          if f is not ... and not nnx.filter_state(rand_state, f)
+      ]
+      if unmatched_init:
+        raise ValueError(
+            'The following filters in `init_randomness_vec_axes` matched no'
+            f' `Randomness` variables on {type(model_to_vectorize).__name__}:'
+            f' {unmatched_init!r}.'
+        )
+
     if clone_all:
       vectorized_model = nnx.clone(model_to_vectorize)
     else:
       vectorized_filters = tuple(k for k, v in v_axes.items() if v.ndim)
-      graph_def, state_to_clone, state_to_merge = nnx.split(
-          model_to_vectorize, vectorized_filters, ...
-      )
-      state_to_clone = nnx.clone(state_to_clone)
-      vectorized_model = nnx.merge(graph_def, state_to_clone, state_to_merge)
-    module_utils.vectorize_module(vectorized_model, vectorization_specs)
+      if vectorized_filters:
+        graph_def, state_to_clone, state_to_merge = nnx.split(
+            model_to_vectorize, vectorized_filters, ...
+        )
+        state_to_clone = nnx.clone(state_to_clone)
+        vectorized_model = nnx.merge(graph_def, state_to_clone, state_to_merge)
+      else:
+        vectorized_model = model_to_vectorize
+    module_utils.vectorize_module(
+        vectorized_model,
+        vectorization_specs,
+        validate_filter_matches=validate_filter_matches,
+    )
     vectorized = VectorizedModel(vectorized_model, mesh=model_to_vectorize.mesh)
-    object.__setattr__(vectorized, '_vector_axes', list(v_axes.items()))
+    object.__setattr__(vectorized, '_vector_axes', tuple(v_axes.items()))
+    object.__setattr__(vectorized, '_method_vec_axes', method_vec_axes)
     return vectorized
 
   def run_vectorized(
@@ -369,10 +784,26 @@ class VectorizedModel(Model):
       vectorization_specs: dict[nnx.filterlib.Filter, cx.Coordinate],
       *,
       clone_all: bool = False,
+      validate_filter_matches: bool = False,
+      assimilate_vec_axes: cx.Coordinate | None = None,
+      advance_vec_axes: cx.Coordinate | None = None,
+      observe_vec_axes: ObserveVecAxes | None = None,
+      init_randomness_vec_axes: InitRandomnessVecAxes | None = None,
+      dynamic_inputs_vec_axes: cx.Coordinate | None = None,
+      diagnostics_vec_axes: cx.Coordinate | None = None,
   ) -> VectorizedModel:
     """Returns a vectorized model with additional vectorization specs."""
     return VectorizedModel.from_model_with_vectorization(
-        self, vectorization_specs, clone_all=clone_all
+        self,
+        vectorization_specs,
+        clone_all=clone_all,
+        validate_filter_matches=validate_filter_matches,
+        assimilate_vec_axes=assimilate_vec_axes,
+        advance_vec_axes=advance_vec_axes,
+        observe_vec_axes=observe_vec_axes,
+        init_randomness_vec_axes=init_randomness_vec_axes,
+        dynamic_inputs_vec_axes=dynamic_inputs_vec_axes,
+        diagnostics_vec_axes=diagnostics_vec_axes,
     )
 
   def vector_axis_for(
@@ -396,10 +827,18 @@ class VectorizedModel(Model):
     """
     candidates = []
     for k, v in self.vector_axes.items():
-      if k != ... and module_utils.is_filter_subset(state_filter, k):
+      if k == ...:
+        continue
+      if module_utils.is_filter_subset(state_filter, k):
         candidates.append(v)
+      elif not module_utils.is_filter_subset(state_filter, nnx.Not(k)):
+        raise ValueError(
+            f'Filter {state_filter} partially overlaps vectorized filter {k!r}'
+            f' in {self.vector_axes=}; pass the corresponding `*_vec_axes`'
+            ' override explicitly.'
+        )
     if not candidates and ... in self.vector_axes:
-      # Handle reminder vectorization separately since ... matches all filters.
+      # Handle remainder vectorization separately since ... matches all filters.
       candidates.append(self.vector_axes[...])
     if len(candidates) != 1:
       raise ValueError(
@@ -408,13 +847,40 @@ class VectorizedModel(Model):
       )
     return candidates[0]
 
+  def _resolve_method_coord(
+      self,
+      override: cx.Coordinate | None,
+      default_filter: nnx.filterlib.Filter,
+      *,
+      require_all_state_axes: bool = False,
+      override_name: str = '',
+  ) -> cx.Coordinate:
+    if override is not None:
+      return override
+    v_axis = self.vector_axis_for(default_filter)
+    if require_all_state_axes:
+      all_axes = _all_coord_axes(self.vector_axes)
+      extra = all_axes - set(v_axis.axes)
+      if extra:
+        raise ValueError(
+            f'Model has vectorized state axes {extra!r} not covered by '
+            f'{default_filter!r} ({v_axis!r}); pass `{override_name}` '
+            'explicitly to `to_vectorized(...)`.'
+        )
+    return v_axis
+
   def assimilate(self, inputs: typing.Observation) -> None:
     """Assimilates observations into the model state."""
 
     def run_assimilate(model, inputs):
       return model.assimilate(inputs)
 
-    v_axis = self.vector_axis_for(typing.Prognostic)
+    v_axis = self._resolve_method_coord(
+        self._method_vec_axes.assimilate, typing.Prognostic
+    )
+    _validate_arg_vector_axes(
+        inputs, v_axis, self.vector_axes, context='assimilate inputs'
+    )
     self.run_vectorized(run_assimilate, v_axis, inputs)
 
   def advance(self) -> None:
@@ -423,7 +889,12 @@ class VectorizedModel(Model):
     def run_advance(model):
       return model.advance()
 
-    v_axis = self.vector_axis_for(typing.Prognostic)
+    v_axis = self._resolve_method_coord(
+        self._method_vec_axes.advance,
+        typing.Prognostic,
+        require_all_state_axes=True,
+        override_name='advance_vec_axes',
+    )
     self.run_vectorized(run_advance, v_axis)
 
   def observe(self, queries: typing.Queries) -> typing.Observation:
@@ -432,7 +903,19 @@ class VectorizedModel(Model):
     def run_observe(model, q):
       return model.observe(q)
 
-    v_axis = self.vector_axis_for(typing.Prognostic)
+    if self._method_vec_axes.observe is not None:
+      return _observe_with_axis_map(
+          self, queries, dict(self._method_vec_axes.observe)
+      )
+    v_axis = self._resolve_method_coord(
+        None,
+        typing.Prognostic,
+        require_all_state_axes=True,
+        override_name='observe_vec_axes',
+    )
+    _validate_arg_vector_axes(
+        queries, v_axis, self.vector_axes, context='queries'
+    )
     return self.run_vectorized(run_observe, v_axis, queries)
 
   @property
@@ -460,12 +943,25 @@ class VectorizedModel(Model):
     def update_dynamic(model, inputs):
       model.update_dynamic_inputs(inputs)
 
-    v_axis = self.vector_axis_for(typing.DynamicInput)
+    v_axis = self._resolve_method_coord(
+        self._method_vec_axes.dynamic_inputs, typing.DynamicInput
+    )
+    _validate_arg_vector_axes(
+        dynamic_inputs, v_axis, self.vector_axes, context='dynamic_inputs'
+    )
     self.run_vectorized(update_dynamic, v_axis, dynamic_inputs)
 
   @module_utils.ensure_unchanged_state_structure
   def initialize_random_processes(self, rng: cx.Field) -> None:
     """Generates new unconditional samples for all random process submodules."""
+    if self._method_vec_axes.init_randomness is not None:
+      _initialize_random_processes_by_spec(
+          self.vectorized_model,
+          self.vector_axes,
+          dict(self._method_vec_axes.init_randomness),
+          rng,
+      )
+      return
 
     def init_rng(model, inputs):
       model.initialize_random_processes(inputs)
@@ -480,7 +976,9 @@ class VectorizedModel(Model):
     def run_reset_diagnostic(model):
       model.reset_diagnostic_state()
 
-    v_axis = self.vector_axis_for(typing.Diagnostic)
+    v_axis = self._resolve_method_coord(
+        self._method_vec_axes.diagnostics, typing.Diagnostic
+    )
     self.run_vectorized(run_reset_diagnostic, v_axis)
 
   def diagnostic_values(self) -> typing.Pytree:
@@ -489,7 +987,9 @@ class VectorizedModel(Model):
     def run_get_diagnostic_values(model):
       return model.diagnostic_values()
 
-    v_axis = self.vector_axis_for(typing.Diagnostic)
+    v_axis = self._resolve_method_coord(
+        self._method_vec_axes.diagnostics, typing.Diagnostic
+    )
     return self.run_vectorized(run_get_diagnostic_values, v_axis)
 
   @property
@@ -1144,9 +1644,7 @@ def unroll_for_template(
     x, _ = typing.unwrap_auxiliary(x)
     return x.coordinate if cx.is_field(x) else x
 
-  combined_coords = jax.tree.map(
-      to_coord, template, is_leaf=is_query_leaf
-  )
+  combined_coords = jax.tree.map(to_coord, template, is_leaf=is_query_leaf)
   has_t0 = list({
       cx.coords.extract(c, coordinates.TimeDelta).deltas[0]
       == np.timedelta64(0, 's')
