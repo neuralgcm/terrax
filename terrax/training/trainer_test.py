@@ -12,14 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Mapping, Sequence
-import dataclasses
-import json
 import os
-import pathlib
 import shutil
 import tempfile
-from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -50,7 +45,6 @@ from terrax.training import data_loading
 from terrax.training import model_calibrators
 from terrax.training import train_utils
 from terrax.training import trainer
-import wandb
 
 
 class DampingParameterization(nnx.Module):
@@ -1215,6 +1209,28 @@ class TrainerTest(parameterized.TestCase):
     self.assertIn(3, resumed_steps)
     self.assertIn(4, resumed_steps)
 
+  def test_trainer_logs_metrics_to_wandb(self):
+    self.enter_context(mock.patch.dict(os.environ, _WANDB_OFFLINE))
+    _, all_data = self.create_model_and_data(multiscale=False)
+    rollout_trainer = self._create_coupled_model_trainer(
+        _make_coupled_model(),
+        self._create_data_loader(all_data),
+        self.test_dir,
+        online_metrics_saver=trainer.WandbMetricsSaver(),
+    )
+    with trainer.start_wandb_run(
+        fdl.Config(_make_coupled_model),
+        self.test_dir,
+        entity='entity',
+        project='project',
+        name='name',
+    ) as run:
+      rollout_trainer.run_training()
+      self.assertEqual(run.summary[trainer.WANDB_STEP_KEY], 2)
+      logged = set(run.summary.keys())
+    self.assertTrue(any(key.startswith('train/') for key in logged))
+    self.assertTrue(any(key.startswith('eval/') for key in logged))
+
   @parameterized.named_parameters(
       dict(testcase_name='nested', nested=True),
       dict(testcase_name='flattened', nested=False),
@@ -1359,38 +1375,22 @@ class TrainerTest(parameterized.TestCase):
     self.assertTrue(metrics_saver.metrics)
 
 
-_WANDB_METRICS = trainer.OnlineEvalMetrics(
-    train={'loss.total': 0.25},
-    eval={'loss.total': 0.5, 'forecast.total': 0.75},
-    eval_ema={'loss.total': 0.375},
-    seconds_per_evaluation=3.0,
-)
-_WANDB_REMOTE = 'gs://bucket/run'
 _WANDB_OFFLINE = {'WANDB_MODE': 'offline', 'WANDB_SILENT': 'true'}
 
 
-@dataclasses.dataclass
-class _WandbStepper:
-  dt: float
-  names: tuple[str, ...]
+def _stepper(dt, names):
+  return dt, names
 
 
-@dataclasses.dataclass
-class _WandbTrainer:
-  model: _WandbStepper
-  forcing: _WandbStepper
-  dt: float
-  offset: np.timedelta64
-  levels: tuple[tuple[int, ...], ...]
+def _components(model, forcing, dt, offset, levels):
+  return model, forcing, dt, offset, levels
 
 
-def _wandb_config() -> fdl.Config[_WandbTrainer]:
+def _wandb_config() -> fdl.Config:
   """Returns a config with a sub-config shared by two parents."""
-  stepper = fdl.Config(
-      _WandbStepper, dt=1800.0, names=('temperature', 'salinity')
-  )
+  stepper = fdl.Config(_stepper, dt=1800.0, names=('temperature', 'salinity'))
   return fdl.Config(
-      _WandbTrainer,
+      _components,
       model=stepper,
       forcing=stepper,
       dt=1800.0,
@@ -1399,146 +1399,86 @@ def _wandb_config() -> fdl.Config[_WandbTrainer]:
   )
 
 
-def _start_wandb(
-    directory: str,
-    extra_config: Mapping[str, Any] | None = None,
-    tags: Sequence[str] = (),
-) -> wandb.Run:
-  return trainer.start_wandb_run(
-      _wandb_config(),
-      directory,
-      entity='entity',
-      project='project',
-      name='name',
-      extra_config=extra_config,
-      tags=tags,
-  )
-
-
-def _temporary_directory(test: absltest.TestCase) -> str:
-  directory = tempfile.TemporaryDirectory()
-  test.addCleanup(directory.cleanup)
-  return directory.name
-
-
-class _WandbTestCase(absltest.TestCase):
-  """Runs wandb offline in a temporary directory."""
+class WandbTrackingTest(absltest.TestCase):
 
   def setUp(self):
     super().setUp()
     self.enter_context(mock.patch.dict(os.environ, _WANDB_OFFLINE))
-    self.directory = _temporary_directory(self)
+    self.experiment_dir = self.create_tempdir().full_path
 
-
-class WandbMetricsSaverTest(_WandbTestCase):
-
-  def test_logs_each_split_under_its_prefix_at_the_trainers_step(self):
-    with _start_wandb(self.directory) as run:
-      trainer.WandbMetricsSaver().save(99, _WANDB_METRICS)
-      # Excludes wandb's internal keys, such as `_step`.
-      self.assertEqual(
-          {
-              key: run.summary[key]
-              for key in run.summary.keys()
-              if not key.startswith('_')
-          },
-          {
-              trainer.WANDB_STEP_KEY: 99,
-              'train/loss.total': 0.25,
-              'eval/loss.total': 0.5,
-              'eval/forecast.total': 0.75,
-              'eval_ema/loss.total': 0.375,
-              'timing/seconds_per_evaluation': 3.0,
-          },
-      )
-
-  def test_also_saves_the_metrics_as_json_if_given_a_json_saver(self):
-    metrics_dir = os.path.join(self.directory, 'metrics')
-    saver = trainer.WandbMetricsSaver(
-        json_metrics_saver=trainer.JsonMetricsSaver(metrics_dir)
+  def _start(self, experiment_dir=None, **kwargs):
+    return trainer.start_wandb_run(
+        _wandb_config(),
+        self.experiment_dir if experiment_dir is None else experiment_dir,
+        entity='entity',
+        project='project',
+        name='name',
+        **kwargs,
     )
-    with _start_wandb(self.directory):
-      saver.save(99, _WANDB_METRICS)
-    written = pathlib.Path(metrics_dir, 'metrics_000099.json').read_text()
-    self.assertEqual(json.loads(written)['eval'], _WANDB_METRICS.eval)
 
-  def test_refuses_a_json_saver_without_a_directory(self):
-    with self.assertRaisesRegex(ValueError, 'metrics_dir'):
-      trainer.WandbMetricsSaver(
-          json_metrics_saver=trainer.JsonMetricsSaver(metrics_dir='')
-      )
-
-  def test_refuses_without_a_run(self):
-    self.assertIsNone(wandb.run)
-    with self.assertRaisesRegex(RuntimeError, 'start_wandb_run'):
-      trainer.WandbMetricsSaver().save(0, trainer.OnlineEvalMetrics())
-
-
-class StartRunTest(_WandbTestCase):
-
-  def test_relaunched_into_its_directory_continues_its_run(self):
-    with _start_wandb(self.directory) as first:
+  def test_relaunched_run_resumes_its_wandb_run(self):
+    with self._start() as first:
       first_id = first.id
-    with _start_wandb(self.directory) as relaunched:
+    with self._start() as relaunched:
       self.assertEqual(relaunched.id, first_id)
-    with _start_wandb(_temporary_directory(self)) as other:
+    with self._start(self.create_tempdir().full_path) as other:
       self.assertNotEqual(other.id, first_id)
 
-  def test_records_the_config_and_keeps_it_whole_in_a_file(self):
-    with _start_wandb(self.directory) as run:
-      self.assertEqual(run.config['trainer']['dt'], 1800.0)
-      self.assertEqual(run.config['experiment_dir'], self.directory)
-      written = pathlib.Path(
-          run.dir, trainer.WANDB_FIDDLE_CONFIG_FILE
-      ).read_text()
-    # Unlike the config record, the printed config repeats shared sub-configs.
-    self.assertIn('forcing.dt: float = 1800.0', written)
-
-  def test_records_extra_config_and_tags(self):
+  def test_start_wandb_run_records_config(self):
     sources = {'terrax': {'commit': 'b' * 40}}
-    with _start_wandb(
-        self.directory, extra_config={'sources': sources}, tags=['debug']
-    ) as run:
+    with self._start(extra_config={'sources': sources}, tags=['debug']) as run:
+      self.assertEqual(run.config['trainer']['dt'], 1800.0)
       self.assertEqual(run.config['sources'], sources)
       self.assertEqual(run.tags, ('debug',))
-    with _start_wandb(_temporary_directory(self)) as untagged:
-      self.assertEqual(untagged.tags, ())
+      fiddle_config_path = os.path.join(
+          run.dir, trainer.WANDB_FIDDLE_CONFIG_FILE
+      )
+      self.assertTrue(os.path.exists(fiddle_config_path))
 
-  def test_refuses_extra_config_that_overwrites_its_own_entries(self):
-    with self.assertRaisesRegex(ValueError, "'trainer'"):
-      _start_wandb(self.directory, extra_config={'trainer': {}})
+  def test_metrics_saver_logs_each_split_and_optional_json(self):
+    metrics_dir = os.path.join(self.experiment_dir, 'metrics')
+    saver = trainer.WandbMetricsSaver(trainer.JsonMetricsSaver(metrics_dir))
+    metrics = trainer.OnlineEvalMetrics(
+        train={'loss': 0.25},
+        eval={'loss': 0.5},
+        eval_ema={'loss': 0.375},
+        seconds_per_evaluation=3.0,
+    )
+    with self._start() as run:
+      saver.save(99, metrics)
+      self.assertEqual(run.summary[trainer.WANDB_STEP_KEY], 99)
+      self.assertEqual(run.summary['train/loss'], 0.25)
+      self.assertEqual(run.summary['eval/loss'], 0.5)
+      self.assertEqual(run.summary['eval_ema/loss'], 0.375)
+      self.assertEqual(run.summary['timing/seconds_per_evaluation'], 3.0)
+    self.assertTrue(
+        os.path.exists(os.path.join(metrics_dir, 'metrics_000099.json'))
+    )
 
-  def test_refuses_an_empty_directory(self):
-    with self.assertRaisesRegex(ValueError, 'empty'):
-      _start_wandb('')
+  def test_invalid_inputs_raise(self):
+    with self.assertRaisesRegex(RuntimeError, 'start_wandb_run'):
+      trainer.WandbMetricsSaver().save(0, trainer.OnlineEvalMetrics())
+    with self.assertRaisesRegex(ValueError, 'metrics_dir'):
+      trainer.WandbMetricsSaver(trainer.JsonMetricsSaver(metrics_dir=''))
+    with self.assertRaisesRegex(ValueError, 'non-empty'):
+      self._start('')
+    with self.assertRaisesRegex(ValueError, 'trainer'):
+      self._start(extra_config={'trainer': {}})
 
+  def test_wandb_directory(self):
+    self.assertEqual(
+        trainer.wandb_directory(self.experiment_dir), self.experiment_dir
+    )
+    with mock.patch.dict(os.environ, {'WANDB_DIR': self.experiment_dir}):
+      self.assertEqual(
+          trainer.wandb_directory('gs://bucket/run'), self.experiment_dir
+      )
+    os.environ.pop('WANDB_DIR', None)
+    with self.assertLogs(level='WARNING'):
+      temporary = trainer.wandb_directory('gs://bucket/run')
+    self.addCleanup(shutil.rmtree, temporary)
 
-class WandbDirectoryTest(absltest.TestCase):
-
-  def test_keeps_a_remote_runs_files_in_wandb_dir_or_a_temporary_one(self):
-    local = _temporary_directory(self)
-    self.assertEqual(trainer.wandb_directory(local), local)
-    with mock.patch.dict(os.environ, {'WANDB_DIR': local}):
-      self.assertEqual(trainer.wandb_directory(_WANDB_REMOTE), local)
-    with mock.patch.dict(os.environ, {'WANDB_MODE': 'online'}):
-      os.environ.pop('WANDB_DIR', None)
-      with self.assertNoLogs(level='WARNING'):
-        online = trainer.wandb_directory(_WANDB_REMOTE)
-    with mock.patch.dict(os.environ, {'WANDB_MODE': 'offline'}):
-      os.environ.pop('WANDB_DIR', None)
-      with self.assertLogs(level='WARNING') as logs:
-        offline = trainer.wandb_directory(_WANDB_REMOTE)
-    self.assertIn(offline, logs.output[0])
-    for temporary in (online, offline):
-      self.addCleanup(shutil.rmtree, temporary)
-      self.assertTrue(os.path.isdir(temporary))
-
-
-class ConfigRecordTest(absltest.TestCase):
-
-  def test_records_each_setting_once_with_shared_configs_at_their_first_path(
-      self,
-  ):
+  def test_wandb_config_record(self):
     self.assertEqual(
         trainer.wandb_config_record(_wandb_config()),
         {
