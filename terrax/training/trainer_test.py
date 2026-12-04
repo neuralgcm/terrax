@@ -1359,7 +1359,6 @@ class TrainerTest(parameterized.TestCase):
     self.assertTrue(metrics_saver.metrics)
 
 
-# an evaluation's metrics, without a train step's time
 _WANDB_METRICS = trainer.OnlineEvalMetrics(
     train={'loss.total': 0.25},
     eval={'loss.total': 0.5, 'forecast.total': 0.75},
@@ -1386,7 +1385,7 @@ class _WandbTrainer:
 
 
 def _wandb_config() -> fdl.Config[_WandbTrainer]:
-  """A config holding one sub-config at two paths, and values of each kind."""
+  """Returns a config with a sub-config shared by two parents."""
   stepper = fdl.Config(
       _WandbStepper, dt=1800.0, names=('temperature', 'salinity')
   )
@@ -1405,7 +1404,6 @@ def _start_wandb(
     extra_config: Mapping[str, Any] | None = None,
     tags: Sequence[str] = (),
 ) -> wandb.Run:
-  """A run of `_config` in `directory`."""
   return trainer.start_wandb_run(
       _wandb_config(),
       directory,
@@ -1418,14 +1416,13 @@ def _start_wandb(
 
 
 def _temporary_directory(test: absltest.TestCase) -> str:
-  """A directory removed when `test` ends."""
   directory = tempfile.TemporaryDirectory()
   test.addCleanup(directory.cleanup)
   return directory.name
 
 
 class _WandbTestCase(absltest.TestCase):
-  """Runs wandb offline, in a temporary directory, for each test."""
+  """Runs wandb offline in a temporary directory."""
 
   def setUp(self):
     super().setUp()
@@ -1438,7 +1435,7 @@ class WandbMetricsSaverTest(_WandbTestCase):
   def test_logs_each_split_under_its_prefix_at_the_trainers_step(self):
     with _start_wandb(self.directory) as run:
       trainer.WandbMetricsSaver().save(99, _WANDB_METRICS)
-      # beside wandb's own (`_step` and others)
+      # Excludes wandb's internal keys, such as `_step`.
       self.assertEqual(
           {
               key: run.summary[key]
@@ -1494,7 +1491,7 @@ class StartRunTest(_WandbTestCase):
       written = pathlib.Path(
           run.dir, trainer.WANDB_FIDDLE_CONFIG_FILE
       ).read_text()
-    # the shared sub-config at each of its paths, the record's once
+    # Unlike the config record, the printed config repeats shared sub-configs.
     self.assertIn('forcing.dt: float = 1800.0', written)
 
   def test_records_extra_config_and_tags(self):
@@ -1527,7 +1524,6 @@ class WandbDirectoryTest(absltest.TestCase):
       os.environ.pop('WANDB_DIR', None)
       with self.assertNoLogs(level='WARNING'):
         online = trainer.wandb_directory(_WANDB_REMOTE)
-    # an offline run's only copy, warned of
     with mock.patch.dict(os.environ, {'WANDB_MODE': 'offline'}):
       os.environ.pop('WANDB_DIR', None)
       with self.assertLogs(level='WARNING') as logs:
@@ -1548,7 +1544,7 @@ class ConfigRecordTest(absltest.TestCase):
         {
             'model.dt': 1800.0,
             'model.names': ['temperature', 'salinity'],
-            # equal to model.dt, and recorded too
+            # Recorded even though it equals `model.dt`.
             'dt': 1800.0,
             'offset': repr(np.timedelta64(1, 'D')),
             'levels[0]': [0, 5],

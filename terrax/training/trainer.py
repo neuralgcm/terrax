@@ -525,63 +525,27 @@ class JsonMetricsSaver(OnlineMetricsSaver):
     output_path.write_text(json.dumps(online_metrics_dict, indent=4))
 
 
-# Tracking training runs on Weights & Biases (wandb).
-#
-# `WandbMetricsSaver` logs the trainer's online metrics to the active wandb
-# run, which `start_wandb_run` starts, or resumes, with the trainer's config.
-# Each experiment directory keeps its wandb run's id, so a run relaunched into
-# its directory continues the same wandb run as it resumes from its
-# checkpoint. Metrics are plotted against the trainer's step, logged as
-# `WANDB_STEP_KEY`, rather than wandb's own step, so a step logged twice (a run
-# resumed from an earlier checkpoint than its last evaluation, or rolled back
-# after a NaN loss) is kept as a second point rather than dropped.
-
-# the trainer's step, which every logged metric is plotted against
 WANDB_STEP_KEY = 'trainer/step'
-# the file in an experiment directory that keeps its wandb run's id
 WANDB_RUN_ID_FILE = 'wandb_run_id'
-# the file in the wandb run that keeps the trainer's whole fiddle config
 WANDB_FIDDLE_CONFIG_FILE = 'fiddle_config.txt'
-# the keys of the run's config that `start_wandb_run` fills itself
 _WANDB_RESERVED_CONFIG_KEYS = ('experiment_dir', 'trainer')
-
 _WANDB_PRIMITIVES = (bool, int, float, str, type(None))
 
 
 @dataclasses.dataclass
 class WandbMetricsSaver(OnlineMetricsSaver):
-  """Logs the trainer's online metrics to the active wandb run.
-
-  Each of the trainer's splits is logged under its own prefix (`train/`,
-  `eval/`, `eval_ema/`), its timings under `timing/` when the trainer gives
-  them, and the step as `WANDB_STEP_KEY`. The trainer saves on its coordinator
-  process only, where the run should be started (`start_wandb_run`).
-
-  Attributes:
-    json_metrics_saver: a saver of the same metrics to JSON files, for
-      scripts that read them, or None to log to wandb only.
-  """
+  """Logs online metrics to the active wandb run, optionally also to JSON."""
 
   json_metrics_saver: JsonMetricsSaver | None = None
 
   def __post_init__(self):
     if self.json_metrics_saver and not self.json_metrics_saver.metrics_dir:
-      raise ValueError(
-          'the JSON metrics saver has no directory: give it a metrics_dir, or'
-          ' leave json_metrics_saver as None to log to wandb only'
-      )
+      raise ValueError('json_metrics_saver must have a metrics_dir.')
 
   def save(self, step: int, online_metrics: OnlineEvalMetrics) -> None:
-    """Logs `online_metrics` at the trainer's `step`, and saves them as JSON.
-
-    Raises:
-      RuntimeError: no wandb run is active.
-    """
     if wandb.run is None:
       raise RuntimeError(
-          'no wandb run is active to log the metrics to: start one on the'
-          ' coordinator process with `start_wandb_run` before'
-          ' training'
+          'No active wandb run; call `start_wandb_run` before training.'
       )
     wandb.run.log(_wandb_metrics_record(step, online_metrics))
     if self.json_metrics_saver:
@@ -591,7 +555,7 @@ class WandbMetricsSaver(OnlineMetricsSaver):
 def _wandb_metrics_record(
     step: int, online_metrics: OnlineEvalMetrics
 ) -> dict[str, float]:
-  """The metrics at `step`, keyed as `WandbMetricsSaver` logs them."""
+  """Flattens `online_metrics` into wandb keys prefixed by split."""
   record = {WANDB_STEP_KEY: step}
   for split in ('train', 'eval', 'eval_ema'):
     for key, value in getattr(online_metrics, split).items():
@@ -604,25 +568,12 @@ def _wandb_metrics_record(
 
 
 def wandb_config_record(config: fdl.Buildable) -> dict[str, Any]:
-  """`config`'s settings, flattened to one entry per setting for wandb.
-
-  Each sub-config shared by several parents (such as the model, which the
-  data loader and every stage's specs may also hold) is recorded once, under
-  the first path that reaches it. A tuple or list of plain values is kept
-  whole, as a list; any other value that is not a plain number, string, bool
-  or None is recorded as its `repr`.
-
-  Args:
-    config: the trainer's config.
-
-  Returns:
-    The settings keyed by their paths in `config`, such as
-    `optimization_config.ema_num_steps`.
-  """
+  """Flattens `config` into one wandb config entry per setting."""
   record = {}
   kept_whole = []
-  # memoizing only the sub-configs, not plain values, which would otherwise
-  # be recorded only at the first path to hold an equal value
+  # Memoizes sub-configs, so one shared by several parents (e.g. the model) is
+  # recorded once at its first path, but not plain values, so equal values at
+  # different paths are all recorded.
   for value, path in daglish.iterate(config, memoize_internables=False):
     if any(path[: len(whole)] == whole for whole in kept_whole):
       continue
@@ -640,43 +591,36 @@ def wandb_config_record(config: fdl.Buildable) -> dict[str, Any]:
 
 
 def wandb_directory(experiment_dir: str) -> str:
-  """Where wandb keeps the local files of the run in `experiment_dir`.
-
-  They are kept in the experiment directory if it is local, else in
-  `WANDB_DIR`, else in a new temporary directory. An online run streams to
-  wandb's server and needs no local files once it ends; an offline run's are
-  its only copy until `wandb sync` uploads them, so a temporary directory is
-  logged as a warning.
-  """
+  """Returns the local directory for wandb files of `experiment_dir`'s run."""
   if '://' not in experiment_dir:
     return experiment_dir
   if os.environ.get('WANDB_DIR'):
     return os.environ['WANDB_DIR']
   temporary = tempfile.mkdtemp(prefix='wandb-')
+  # An offline run's files are its only copy until `wandb sync` uploads them.
   if os.environ.get('WANDB_MODE') in ('offline', 'dryrun'):
     logging.warning(
-        'wandb keeps this offline run only in %s, a temporary directory:'
-        ' upload it with `wandb sync` before the directory is removed, or set'
-        ' WANDB_DIR to keep it elsewhere',
+        'Offline wandb run is kept only in temporary directory %s; set'
+        ' WANDB_DIR to keep it elsewhere.',
         temporary,
     )
   return temporary
 
 
 def _wandb_run_id(experiment_dir: str) -> str:
-  """The wandb run id kept in `experiment_dir`, written there if new."""
+  """Returns the wandb run id stored in `experiment_dir`, creating it if new."""
+  # Stored so that a run relaunched into `experiment_dir` resumes its wandb run.
   path = epath.Path(experiment_dir) / WANDB_RUN_ID_FILE
   if path.exists():
     return path.read_text().strip()
   path.parent.mkdir(parents=True, exist_ok=True)
-  # wandb's ids are lowercase letters and digits
   run_id = secrets.token_hex(8)
   path.write_text(run_id)
   return run_id
 
 
 def _save_wandb_fiddle_config(run: wandb.Run, config: fdl.Buildable) -> None:
-  """Saves `config`, as fiddle prints it, in the run's fiddle config file."""
+  """Saves the full printed `config` to the run's files."""
   path = os.path.join(run.dir, WANDB_FIDDLE_CONFIG_FILE)
   with open(path, 'w') as file:
     file.write(printing.as_str_flattened(config))
@@ -693,43 +637,27 @@ def start_wandb_run(
     extra_config: Mapping[str, Any] | None = None,
     tags: Sequence[str] = (),
 ) -> wandb.Run:
-  """Starts, or resumes, the wandb run of the training run in `experiment_dir`.
-
-  Call it on the coordinator process only (`is_coordinator`), where
-  the trainer saves its metrics, and use the run as a context manager around
-  training, so that it ends marked failed if training raises.
+  """Starts or resumes the wandb run for `experiment_dir` on the coordinator.
 
   Args:
-    config: the trainer's config, recorded as the run's `trainer` config
-      (`wandb_config_record`) and whole, as fiddle prints it, in its
-      `WANDB_FIDDLE_CONFIG_FILE`.
-    experiment_dir: the training run's directory, which keeps the wandb run's
-      id (`WANDB_RUN_ID_FILE`) and, if local, wandb's local files
-      (`wandb_directory`).
-    entity: the wandb user or team the run is logged to.
-    project: the wandb project the run is logged to.
-    name: the run's name on wandb.
-    extra_config: more entries for the run's config, such as the state of the
-      source the run runs; None for none. Its keys may not be those this
-      function fills itself, `experiment_dir` and `trainer`.
-    tags: the run's tags on wandb.
+    config: trainer config, recorded in the run's config and files.
+    experiment_dir: experiment directory, which stores the wandb run id.
+    entity: wandb user or team.
+    project: wandb project.
+    name: wandb run name.
+    extra_config: additional run config entries, other than `experiment_dir`
+      and `trainer`.
+    tags: wandb run tags.
 
   Returns:
-    The run, which logs against the trainer's step (`WANDB_STEP_KEY`).
-
-  Raises:
-    ValueError: `experiment_dir` is empty, or `extra_config` has a key this
-      function fills itself.
+    The wandb run, to be used as a context manager around training.
   """
   if not experiment_dir:
-    raise ValueError('the experiment directory is empty: give the run one')
+    raise ValueError('experiment_dir must be non-empty.')
   extra_config = dict(extra_config or {})
   reserved = sorted(set(extra_config) & set(_WANDB_RESERVED_CONFIG_KEYS))
   if reserved:
-    raise ValueError(
-        f'extra_config has the keys {reserved}, which start_wandb_run fills'
-        ' itself: give those entries other names'
-    )
+    raise ValueError(f'extra_config may not contain the keys {reserved}.')
   directory = wandb_directory(experiment_dir)
   os.makedirs(directory, exist_ok=True)
   run = wandb.init(
@@ -746,11 +674,12 @@ def start_wandb_run(
           **extra_config,
       },
   )
+  # Plots metrics against the trainer's step rather than wandb's, so steps
+  # repeated after restoring a checkpoint or a NaN rollback are not dropped.
   run.define_metric(WANDB_STEP_KEY)
   run.define_metric('*', step_metric=WANDB_STEP_KEY)
   _save_wandb_fiddle_config(run, config)
   return run
-
 
 def _merge_online_metrics(
     metrics_list: Sequence[OnlineEvalMetrics],
