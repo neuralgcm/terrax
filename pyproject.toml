@@ -51,6 +51,8 @@ dependencies = [
     "tqdm",
     "tree-math",
     "treescope",
+    # tracking training runs on Weights & Biases (trainer.WandbMetricsSaver)
+    "wandb",
     "xarray>=2026.4.0",
     "zarr>= 3.1.4",
 ]
@@ -64,11 +66,6 @@ tests = [
     "absl-py",
     "chex",
     "pytest",
-    "wandb",
-]
-# tracking training runs on Weights & Biases (terrax.training.wandb_tracking)
-wandb = [
-    "wandb",
 ]
 docs = [
     "furo==2024.4.27",
