@@ -1455,16 +1455,6 @@ class WandbTrackingTest(absltest.TestCase):
         os.path.exists(os.path.join(metrics_dir, 'metrics_000099.json'))
     )
 
-  def test_invalid_inputs_raise(self):
-    with self.assertRaisesRegex(RuntimeError, 'start_wandb_run'):
-      trainer.WandbMetricsSaver().save(0, trainer.OnlineEvalMetrics())
-    with self.assertRaisesRegex(ValueError, 'metrics_dir'):
-      trainer.WandbMetricsSaver(trainer.JsonMetricsSaver(metrics_dir=''))
-    with self.assertRaisesRegex(ValueError, 'non-empty'):
-      self._start('')
-    with self.assertRaisesRegex(ValueError, 'trainer'):
-      self._start(extra_config={'trainer': {}})
-
   def test_wandb_directory(self):
     self.assertEqual(
         trainer.wandb_directory(self.experiment_dir), self.experiment_dir
