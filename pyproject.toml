@@ -64,6 +64,11 @@ tests = [
     "absl-py",
     "chex",
     "pytest",
+    "wandb",
+]
+# tracking training runs on Weights & Biases (terrax.training.wandb_tracking)
+wandb = [
+    "wandb",
 ]
 docs = [
     "furo==2024.4.27",
