@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import os
+import re
 import shutil
 import tempfile
 
@@ -30,10 +32,12 @@ from terrax.core import api
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import observation_operators
+from terrax.core import random_processes
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import xarray_utils
 from terrax.metrics import aggregation
+from terrax.metrics import deterministic_losses
 from terrax.metrics import deterministic_metrics
 from terrax.metrics import evaluators
 from terrax.metrics import probabilistic_losses
@@ -114,6 +118,49 @@ class TestLorenz96WithTwoScales(lorenz96.Lorenz96WithTwoScales):
     super().__post_init__()
     # Add a dummy param to ensure params is not empty
     self.dummy_param = nnx.Param(jnp.array(0.0))
+
+
+class EncodedLorenz96WithTwoScales(TestLorenz96WithTwoScales):
+  """Scales its slow state by a parameter as it assimilates, as an encoder."""
+
+  def __post_init__(self):
+    super().__post_init__()
+    self.encoder_scale = nnx.Param(jnp.array(1.1))
+    # Random process whose draws perturb the slow state, if set.
+    self.perturbation = None
+
+  def assimilate(self, inputs: dict[str, dict[str, cx.Field]]) -> None:
+    super().assimilate(inputs)
+    x = self.x.get_value() * self.encoder_scale.get_value()
+    if self.perturbation is not None:
+      x += self.perturbation.state_values(self.k_axis)
+    self.x.set_value(x)
+
+
+class DetachingLorenz96WithTwoScales(EncodedLorenz96WithTwoScales):
+  """Detaches its state every `detach_every` advances, after the first."""
+
+  def __post_init__(self):
+    super().__post_init__()
+    self.detach_every = 4
+    self.advances = typing.Prognostic(cx.field(jnp.zeros((), jnp.int32)))
+
+  def assimilate(self, inputs: dict[str, dict[str, cx.Field]]) -> None:
+    super().assimilate(inputs)
+    self.advances.set_value(cx.field(jnp.zeros((), jnp.int32)))
+
+  def advance(self) -> None:
+    count = self.advances.get_value().data
+    detach = (count % self.detach_every == 0) & (count > 0)
+    for prognostic in (self.x, self.y):
+      prognostic.set_value(
+          jax.tree.map(
+              lambda v: jnp.where(detach, jax.lax.stop_gradient(v), v),
+              prognostic.get_value(),
+          )
+      )
+    super().advance()
+    self.advances.set_value(cx.field(count + 1))
 
 
 class InMemorySaver(trainer.OnlineMetricsSaver):
@@ -1349,6 +1396,238 @@ class TrainerTest(parameterized.TestCase):
     )
     rollout_trainer.run_training()
     self.assertTrue(metrics_saver.metrics)
+
+
+class GradientHorizonTest(parameterized.TestCase):
+  """Tests `TrainStage.gradient_horizon` on the two-scale Lorenz-96 model."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    _, cls.all_data = TrainerTest.create_model_and_data(
+        TrainerTest(), multiscale=True
+    )
+
+  def setUp(self):
+    super().setUp()
+    self.test_dir = self.create_tempdir().full_path
+
+  def _model(self, model_class=EncodedLorenz96WithTwoScales, perturbed=False):
+    # Away from the forcing of 10 that made the data, so the gradient is not 0.
+    model = model_class(
+        cx.LabeledAxis('k', np.arange(8)),
+        cx.LabeledAxis('j', np.arange(4)),
+        forcing=nnx.Param(jnp.array(9.0)),
+        h=nnx.Param(jnp.array(0.8)),
+    )
+    if perturbed:
+      # Ensemble members draw different perturbations.
+      model.perturbation = random_processes.NormalUncorrelated.construct(
+          model.k_axis, std=0.1, rngs=nnx.Rngs(0)
+      )
+    return model
+
+  def _trainer(
+      self,
+      model,
+      slow_steps,
+      gradient_horizons=(None,),
+      ensemble_size=1,
+      lead_time_scaled=False,
+      **options,
+  ):
+    """Returns a trainer with a stage per horizon of `slow_steps` - 1 steps."""
+    # The slow variable is observed every 4 advances, the fast one every one.
+    dt_fast = model.timestep
+    dt_slow = dt_fast * 4
+    fast_steps = (slow_steps - 1) * 4 + 1
+    inputs_spec = {
+        'slow': _construct_spec(
+            model.inputs_spec['slow'],
+            coordinates.TimeDelta(np.arange(slow_steps) * dt_slow),
+        ),
+        'fast': _construct_spec(
+            model.inputs_spec['fast'],
+            coordinates.TimeDelta(np.arange(fast_steps) * dt_fast),
+        ),
+    }
+    queries_spec = {
+        'slow': {'x': cx.LabeledAxis('k', np.arange(8))},
+        'fast': {
+            'y': cx.coords.compose(
+                cx.LabeledAxis('k', np.arange(8)),
+                cx.LabeledAxis('j', np.arange(4)),
+            )
+        },
+    }
+    # An ensemble is trained on CRPS, which compares its members.
+    if ensemble_size > 1:
+      metric = probabilistic_losses.CRPS()
+    else:
+      metric = deterministic_losses.MSE()
+    error = evaluators.Evaluator(
+        metrics={'error': metric},
+        aggregators={
+            'error': aggregation.Aggregator(
+                dims_to_reduce=('ensemble', 'batch', 'k', 'j'),
+                weight_by=[],
+                # Reads each target's lead time, so chunks need the right ones.
+                scale_by=[
+                    scaling.GeneralizedLeadTimeScaler(
+                        base_squared_error_in_hours=1.0
+                    )
+                ]
+                if lead_time_scaled
+                else [],
+            )
+        },
+    )
+    loss = evaluators.NestedEvaluators(
+        evaluators={'slow': error, 'fast': error}
+    )
+    stages = [
+        trainer.TrainStage(
+            duration=1,
+            inputs_spec=inputs_spec,
+            dynamic_inputs_spec={},
+            queries_spec=queries_spec,
+            loss=loss,
+            time_sample_offset=dt_slow,
+            train_time_slice=None,
+            eval_time_slice=None,
+            gradient_horizon=gradient_horizon,
+        )
+        for gradient_horizon in gradient_horizons
+    ]
+    evaluation = trainer.EvalSchema(
+        cadence=1,
+        inputs_spec=inputs_spec,
+        dynamic_inputs_spec={},
+        queries_spec=queries_spec,
+        metrics_evaluator=loss,
+        batch_size_per_device=1,
+        num_batches=0,
+        time_sample_offset=dt_slow,
+        train_time_slice=None,
+        eval_time_slice=None,
+        name='eval',
+    )
+    # The batch takes the devices that the ensemble leaves.
+    spmd_mesh = trainer.create_spmd_mesh(ensemble_size, 1, 1, 1)
+    return trainer.RolloutTrainer(
+        experiment_dir=self.test_dir,
+        model=model,
+        data_loader=data_loading.DataLoader(
+            all_data=self.all_data,
+            parallelism_mesh=trainer.create_training_mesh(
+                spmd_mesh, {'horizontal': {}}
+            ),
+            loading_partition_schema='horizontal',
+        ),
+        process_observations=transforms.Identity(),
+        calibration_modules=None,
+        train_schedule=trainer.TrainSchedule(stages=stages),
+        eval_schedule=trainer.EvalSchedule(stages=[evaluation]),
+        # With a learning rate of 1, a step's update is minus the gradient.
+        optimization_config=trainer.OptimizationConfig(
+            optax.sgd(1.0), ema_num_steps=1
+        ),
+        initial_checkpoint=None,
+        checkpoint_config=trainer.CheckpointConfig(
+            save_interval_steps=1,
+            keep_every_n_steps=1,
+            model_config_str='{}',
+            metadata={},
+        ),
+        auto_restart_config=trainer.AutoRestartConfig(),
+        remat_config=trainer.RematConfig(),
+        ensemble_axis=cx.SizedAxis('ensemble', ensemble_size),
+        online_metrics_saver=InMemorySaver(),
+        **options,
+    )
+
+  def _loss_and_gradient(
+      self, model, slow_steps, gradient_horizon=None, **options
+  ):
+    """Returns the loss and gradient of the first train step, by param path."""
+    rollout_trainer = self._trainer(
+        model, slow_steps, (gradient_horizon,), **options
+    )
+    _, _, state = rollout_trainer.initialize_experiment()
+    train_iter, train_step, _ = rollout_trainer.build_train_and_eval_iterators(
+        0
+    )
+    inputs, dynamic_data = next(train_iter)
+    updated, loss = train_step(state, 0, inputs, dynamic_data)
+    gradient = jax.tree.map(
+        lambda before, after: np.asarray(before - after),
+        state.params,
+        updated.params,
+    )
+    return float(loss), {
+        jax.tree_util.keystr(path): leaf
+        for path, leaf in jax.tree_util.tree_leaves_with_path(gradient)
+    }
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='of_one_slow_step_with_initial_loss',
+          slow_steps=4,
+          horizon_steps=1,
+          include_initial_loss=True,
+      ),
+      dict(
+          testcase_name='of_two_slow_steps_of_an_ensemble',
+          slow_steps=7,
+          horizon_steps=2,
+          ensemble_size=2,
+          lead_time_scaled=True,
+          use_data_loading_callback=True,
+      ),
+  )
+  def test_gradient_is_truncated_at_the_horizon(
+      self, slow_steps, horizon_steps, ensemble_size=1, **options
+  ):
+    # Three chunks, detached where the reference model detaches itself.
+    model = functools.partial(self._model, perturbed=ensemble_size > 1)
+    options['ensemble_size'] = ensemble_size
+    dt_slow = model().timestep * 4
+    loss, chunked = self._loss_and_gradient(
+        model(), slow_steps, dt_slow * horizon_steps, **options
+    )
+    detaching = model(DetachingLorenz96WithTwoScales)
+    detaching.detach_every = 4 * horizon_steps
+    reference_loss, reference = self._loss_and_gradient(
+        detaching, slow_steps, **options
+    )
+    _, whole = self._loss_and_gradient(model(), slow_steps, **options)
+    self.assertEqual(set(chunked), set(reference))
+    for path, values in reference.items():
+      np.testing.assert_allclose(chunked[path], values, rtol=1e-5, err_msg=path)
+    # Detaching leaves the loss of the whole rollout unchanged.
+    np.testing.assert_allclose(loss, reference_loss, rtol=1e-6)
+    # The first chunk's loss reaches the parameters of the initialization.
+    self.assertNotEqual(chunked["['encoder_scale'].value"], 0.0)
+    # Truncating changes the gradient, so the comparison is not vacuous.
+    forcing = "['forcing'].value"
+    self.assertNotEqual(chunked[forcing], 0.0)
+    self.assertGreater(
+        abs(chunked[forcing] - whole[forcing]), 1e-3 * abs(whole[forcing])
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='not_a_whole_slow_step', fast_steps=2),
+      dict(testcase_name='not_dividing_the_rollout', fast_steps=8),
+  )
+  def test_refuses_a_horizon_that_does_not_fit(self, fast_steps):
+    # 4 slow steps roll out 3 slow steps of 4 advances each.
+    dt_fast = self._model().timestep
+    horizon = dt_fast * fast_steps
+    # A later stage is checked as well as the first.
+    with self.assertRaisesRegex(
+        ValueError, re.escape(f'gradient_horizon={horizon} ')
+    ):
+      self._trainer(self._model(), 4, (dt_fast * 4, horizon))
 
 
 if __name__ == '__main__':
