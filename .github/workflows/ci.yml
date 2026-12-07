@@ -30,7 +30,7 @@ jobs:
         cache: 'pip'
     - name: Install Terrax
       run: |
-        pip install -e .[tests,wandb]
+        pip install -e .[tests]
     - name: Run unit tests
       run: |
         pytest -v terrax
