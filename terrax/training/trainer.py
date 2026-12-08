@@ -33,6 +33,7 @@ from jax import checkpoint_policies as cp  # pylint: disable=g-importing-member
 from jax.ad_checkpoint import checkpoint_name  # pylint: disable=g-importing-member
 from jax.experimental import compute_on
 from jax.experimental import multihost_utils
+import jax.numpy as jnp
 import jax.sharding
 import numpy as np
 import optax
@@ -243,6 +244,17 @@ def _untag_positional(inputs: PyTree, axis: cx.Coordinate) -> PyTree:
     return f
 
   return jax.tree.map(_untag, inputs, is_leaf=cx.is_field)
+
+
+def _outermost_steps_chunk(
+    tree: PyTree, axis: int, chunk: jax.Array | int, chunk_steps: int
+) -> PyTree:
+  """Slices `axis`, the outermost scan's steps, to chunk `chunk` of them."""
+  start = chunk * chunk_steps
+  return jax.tree.map(
+      lambda x: jax.lax.dynamic_slice_in_dim(x, start, chunk_steps, axis),
+      tree,
+  )
 
 
 def _prepare_inputs_and_targets(
@@ -756,6 +768,18 @@ class TrainStage:
   shuffle_buffer_size: int = 0
   dataset_rng_seed: int = 0
   random_process_rng_seed: int = 0
+  # Backpropagates through chunks of this duration one at a time, if set.
+  gradient_horizon: np.timedelta64 | None = None
+
+  def __post_init__(self):
+    if self.gradient_horizon is not None and not (
+        isinstance(self.gradient_horizon, np.timedelta64)
+        and self.gradient_horizon > np.timedelta64(0, 's')
+    ):
+      raise ValueError(
+          'gradient_horizon must be a positive np.timedelta64, got'
+          f' {self.gradient_horizon!r}.'
+      )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -920,6 +944,7 @@ class RolloutTrainer:
             ' that the `train_schedule_config` defines consistent'
             ' dynamic_inputs_spec.'
         ) from e
+      self._gradient_chunks(stage)  # Validates gradient_horizon.
 
     self._checkpoint_dir = os.path.join(self.experiment_dir, 'checkpoints')
     epath.Path(self._checkpoint_dir).mkdir(
@@ -1024,6 +1049,37 @@ class RolloutTrainer:
     nested_specs = scan_utils.nested_scan_specs(flat_spec, dt=dt, ref_t0=t0)  # pyrefly: ignore[bad-argument-type]
     steps = scan_utils.nested_scan_steps(flat_spec, dt=dt, ref_t0=t0)  # pyrefly: ignore[bad-argument-type]
     return steps, nested_specs  # pyrefly: ignore[bad-return]
+
+  def _train_nested_steps_and_queries_specs(
+      self, train_stage: TrainStage
+  ) -> tuple[tuple[int, ...], tuple[data_specs.QueriesSpec, ...]]:
+    """Returns the nested steps and timed queries specs of a train stage."""
+    rollout_spec = data_loading.sel_target_timedeltas(train_stage.inputs_spec)
+    # rollout inputs might contain fields that are only used for initialization,
+    # so we keep only targets and fields inserted into queries.
+    rollout_spec = data_loading.select_query_data(
+        rollout_spec, train_stage.queries_spec
+    )
+    full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
+        rollout_spec, train_stage.queries_spec  # pyrefly: ignore[bad-argument-type]
+    )
+    return self._get_nested_steps_and_specs(full_queries_spec)  # pyrefly: ignore[bad-argument-type,bad-return]
+
+  def _gradient_chunks(self, train_stage: TrainStage) -> int:
+    """Returns the number of chunks the stage's gradient horizon makes."""
+    horizon = train_stage.gradient_horizon
+    if horizon is None:
+      return 1
+    nested_steps, _ = self._train_nested_steps_and_queries_specs(train_stage)
+    outer_step = self.model.timestep * math.prod(nested_steps[:-1])
+    rollout = outer_step * nested_steps[-1]
+    zero = np.timedelta64(0, 's')
+    if horizon % outer_step != zero or rollout % horizon != zero:
+      raise ValueError(
+          f'gradient_horizon={horizon} must be a multiple of the outermost'
+          f' scan step {outer_step} that divides the rollout of {rollout}.'
+      )
+    return int(rollout // horizon)
 
   def _setup_callbacks(
       self, stage: EvalSchema | TrainStage
@@ -1219,6 +1275,21 @@ class RolloutTrainer:
     )
     return prediction_struct, target_struct
 
+  def _vectorized_model(
+      self,
+      model: api.Model,
+      dynamic_data: PyTree,
+      batch_axis: cx.SizedAxis,
+      ensemble_axis: cx.SizedAxis,
+  ) -> api.Model:
+    """Returns `model` vectorized for a rollout, with its dynamic inputs."""
+    b_model = model.to_vectorized({
+        typing.SimulationVariable: batch_axis,
+        typing.DynamicInput: batch_axis,
+    })
+    b_model.update_dynamic_inputs(dynamic_data)
+    return b_model.to_vectorized({typing.SimulationVariable: ensemble_axis})
+
   def _initialize_vectorized_model(
       self,
       model: api.Model,
@@ -1229,12 +1300,9 @@ class RolloutTrainer:
       ensemble_axis: cx.SizedAxis,
   ) -> api.Model:
     """Initializes a vectorized model for a rollout."""
-    b_model = model.to_vectorized({
-        typing.SimulationVariable: batch_axis,
-        typing.DynamicInput: batch_axis,
-    })
-    b_model.update_dynamic_inputs(dynamic_data)
-    eb_model = b_model.to_vectorized({typing.SimulationVariable: ensemble_axis})
+    eb_model = self._vectorized_model(
+        model, dynamic_data, batch_axis, ensemble_axis
+    )
     eb_model.initialize_random_processes(rng)
     eb_model.assimilate(init_slice)
     return eb_model
@@ -1623,16 +1691,16 @@ class RolloutTrainer:
         rollout_spec, train_stage.queries_spec
     )
     _, nested_targets_spec = self._get_nested_steps_and_specs(targets_spec)  # pyrefly: ignore[bad-argument-type]
-    full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
-        rollout_spec, train_stage.queries_spec  # pyrefly: ignore[bad-argument-type]
-    )
-    nested_steps, nested_timed_queries_specs = self._get_nested_steps_and_specs(
-        full_queries_spec  # pyrefly: ignore[bad-argument-type]
+    nested_steps, nested_timed_queries_specs = (
+        self._train_nested_steps_and_queries_specs(train_stage)
     )
     nested_queries_specs = tuple(
         data_specs.map_queries_spec(_remove_timedelta, spec)
         for spec in nested_timed_queries_specs
     )
+    gradient_chunks = self._gradient_chunks(train_stage)
+    # Each chunk scans this many steps of the outermost level.
+    chunk_steps = (*nested_steps[:-1], nested_steps[-1] // gradient_chunks)
 
     # Setting up model components and helper functions.
     (
@@ -1644,18 +1712,8 @@ class RolloutTrainer:
     step_fn, observe_fn, process_fn = self._get_step_observe_process_fns()
     include_initial_loss = self.include_initial_loss
 
-    def batched_parameter_loss_fn(
-        params, non_params, rng, inputs, dynamic_data
-    ):
-      """Computes evaluation metrics for a batch of targets."""
-      init_slice, loaded_targets = _prepare_inputs_and_targets(
-          inputs,
-          self.model.timestep,
-          retrieve_fns,
-          train_stage.queries_spec,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
-      )
-
+    def initialize(params, non_params, rng, init_slice, dynamic_data):
+      """Returns the initialized model, evaluators and initial agg states."""
       # Initializing the model state.
       process_obs, model = self._merge_model_and_process_obs(
           process_def,
@@ -1707,6 +1765,18 @@ class RolloutTrainer:
             observe_fn=observe_fn,
             process_fn=process_fn,
         )
+      return eb_model, process_obs, nested_evaluators, init_agg_states
+
+    def collect_statistics(
+        steps,
+        step_idx,
+        agg_states,
+        eb_model,
+        process_obs,
+        loaded_targets,
+        nested_evaluators,
+    ):
+      """Advances `eb_model` over nested `steps`, aggregating the loss."""
 
       def collect_statistics_step(
           carry, model, process_obs, loaded_targets_slice, evaluator_slice
@@ -1726,7 +1796,7 @@ class RolloutTrainer:
           in_axes=(nnx.Carry, model_state_scan_axes, None, 1, 0),
           out_axes=nnx.Carry,
           nest_level=0,
-          nested_steps=nested_steps,
+          nested_steps=steps,
           nested_queries_spec=nested_queries_specs,
           retrieve_fns=retrieve_fns,
           nested_evaluators_groups=(nested_evaluators,),
@@ -1737,19 +1807,160 @@ class RolloutTrainer:
           batch_axis=batch_axis,
       )
 
-      _, (loss_agg_state_tuple,) = scan_fn(
-          (0, (init_agg_states,)),
+      step_idx, (agg_states,) = scan_fn(
+          (step_idx, (agg_states,)),
           eb_model,
           process_obs,
-          loaded_targets if loaded_targets else (None,) * len(nested_steps),
+          loaded_targets if loaded_targets else (None,) * len(steps),
           (nested_evaluators,),
       )
+      return step_idx, agg_states
+
+    def total_loss(loss_agg_state_tuple):
       # Flatten aggregation states from all levels.
       full_agg_state = functools.reduce(
           _merge_agg_states, loss_agg_state_tuple, {}
       )
       loss_value = loss_evaluator.evaluate_total({}, {}, full_agg_state).data  # pyrefly: ignore[bad-argument-type]
       return loss_value
+
+    def batched_parameter_loss_fn(
+        params, non_params, rng, inputs, dynamic_data
+    ):
+      """Computes evaluation metrics for a batch of targets."""
+      init_slice, loaded_targets = _prepare_inputs_and_targets(
+          inputs,
+          self.model.timestep,
+          retrieve_fns,
+          train_stage.queries_spec,
+          batch_axis,  # pyrefly: ignore[bad-argument-type]
+      )
+      eb_model, process_obs, nested_evaluators, init_agg_states = initialize(
+          params, non_params, rng, init_slice, dynamic_data
+      )
+      _, loss_agg_state_tuple = collect_statistics(
+          nested_steps,
+          0,
+          init_agg_states,
+          eb_model,
+          process_obs,
+          loaded_targets,
+          nested_evaluators,
+      )
+      return total_loss(loss_agg_state_tuple)
+
+    def chunked_loss_and_gradient(
+        params, non_params, rng, inputs, dynamic_data
+    ):
+      """Returns the loss and its gradient truncated at `gradient_horizon`."""
+      # Totals the chunks' agg states, then sums each chunk's VJP of the loss.
+      init_slice, loaded_targets = _prepare_inputs_and_targets(
+          inputs,
+          self.model.timestep,
+          retrieve_fns,
+          train_stage.queries_spec,
+          batch_axis,  # pyrefly: ignore[bad-argument-type]
+      )
+      if not loaded_targets:
+        loaded_targets = (None,) * len(nested_steps)
+      nested_evaluators = create_nested_evaluators(
+          loss_evaluator,
+          nested_targets_spec,
+          self.model.timestep,
+      )
+
+      def run_chunk(params, model_state, chunk):
+        process_obs, model = self._merge_model_and_process_obs(
+            process_def,
+            process_params,
+            model_def,
+            params,
+            non_params,
+            temporaries,
+        )
+        eb_model = self._vectorized_model(
+            model, dynamic_data, batch_axis, ensemble_axis  # pyrefly: ignore[bad-argument-type]
+        )
+        model_state = self.training_mesh.with_sharding_constraint(
+            model_state, 'horizontal'
+        )
+        # TODO(adam-subel): Keep non-SimulationVariable state set in assimilate.
+        nnx.update(eb_model, model_state)
+        zero_agg_states = self._create_initial_nested_agg_states(
+            loss_evaluator,
+            eb_model,
+            process_obs,
+            nested_rollout_specs,
+            nested_queries_specs,
+            train_stage.batch_size_per_device,
+        )
+        # Targets scan the outermost level along axis 1, evaluators along 0.
+        _, agg_states = collect_statistics(
+            chunk_steps,
+            chunk * math.prod(chunk_steps),  # The chunk's first step.
+            zero_agg_states,
+            eb_model,
+            process_obs,
+            _outermost_steps_chunk(loaded_targets, 1, chunk, chunk_steps[-1]),
+            _outermost_steps_chunk(
+                nested_evaluators, 0, chunk, chunk_steps[-1]
+            ),
+        )
+        return agg_states, nnx.state(eb_model, typing.SimulationVariable)
+
+      def first_chunk(params):
+        eb_model, _, _, init_agg_states = initialize(
+            params, non_params, rng, init_slice, dynamic_data
+        )
+        model_state = nnx.state(eb_model, typing.SimulationVariable)
+        agg_states, model_state = run_chunk(params, model_state, 0)
+        return self.combine_agg_states(init_agg_states, agg_states), model_state
+
+      def add_chunk_agg_states(carry, chunk):
+        model_state, agg_states = carry
+        chunk_agg_states, model_state = run_chunk(params, model_state, chunk)
+        agg_states = self.combine_agg_states(agg_states, chunk_agg_states)
+        return (model_state, agg_states), None
+
+      agg_states, model_state = first_chunk(params)
+      (_, agg_states), _ = jax.lax.scan(
+          add_chunk_agg_states,
+          (model_state, agg_states),
+          jnp.arange(1, gradient_chunks),
+      )
+      loss, agg_states_gradient = jax.value_and_grad(total_loss)(agg_states)
+
+      def add_chunk_gradient(carry, chunk):
+        model_state, gradient = carry
+
+        def first():
+          _, vjp, state = jax.vjp(first_chunk, params, has_aux=True)
+          return vjp(agg_states_gradient)[0], state
+
+        def later():
+          _, vjp, state = jax.vjp(
+              lambda p: run_chunk(p, model_state, chunk), params, has_aux=True
+          )
+          return vjp(agg_states_gradient)[0], state
+
+        # One scan over all chunks keeps one chunk's residuals at a time.
+        chunk_gradient, model_state = jax.lax.cond(chunk == 0, first, later)
+        gradient = jax.tree.map(jnp.add, gradient, chunk_gradient)
+        return (model_state, gradient), None
+
+      zero_gradient = jax.tree.map(jnp.zeros_like, params)
+      (_, gradient), _ = jax.lax.scan(
+          add_chunk_gradient,
+          # The first chunk starts from the initialization, not this state.
+          (model_state, zero_gradient),
+          jnp.arange(gradient_chunks),
+      )
+      return loss, gradient
+
+    if gradient_chunks == 1:
+      loss_and_gradient = jax.value_and_grad(batched_parameter_loss_fn)
+    else:
+      loss_and_gradient = chunked_loss_and_gradient
 
     # We would use donate_argnums here to update experiment_state in-place, but
     # that would mean we could not save the checkpoint in a separable thread.
@@ -1764,7 +1975,7 @@ class RolloutTrainer:
           mesh=self.spmd_mesh,
       )
       rng = cx.field(rng, batch_axis, self.ensemble_axis)
-      loss, grad = jax.value_and_grad(batched_parameter_loss_fn)(
+      loss, grad = loss_and_gradient(
           params, non_params, rng, inputs, dynamic_data
       )
 
