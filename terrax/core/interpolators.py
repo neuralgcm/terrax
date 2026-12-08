@@ -15,8 +15,10 @@
 """Modules that interpolate data from one coordinate system to another."""
 
 import abc
+from collections.abc import Mapping
 import dataclasses
 import functools
+import math
 from typing import Generic, Literal, Protocol, TypeVar, overload
 
 import coordax as cx
@@ -668,6 +670,37 @@ def _splat_out_template(
   return template
 
 
+def _interpolate_patches(
+    stacked: jax.Array,
+    rows: jax.Array,
+    weights: jax.Array,
+    valid: jax.Array,
+) -> jax.Array:
+  """Interpolates rows of `stacked` to queries, one patch of queries at a time.
+
+  Args:
+    stacked: Values at the grid nodes, shape `[n_nodes, n_columns]`.
+    rows: Rows of the 4 corner nodes of the queries, shape `[n_patches,
+      patch_size, 4]`.
+    weights: Bilinear weights of the corner nodes, shape of `rows`.
+    valid: Whether the queries are valid, shape `[n_patches, patch_size]`.
+
+  Returns:
+    Values at the queries, NaN at invalid ones, with shape `[n_patches,
+    patch_size, n_columns]`.
+  """
+
+  def interpolate_patch(
+      patch: tuple[jax.Array, jax.Array, jax.Array],
+  ) -> jax.Array:
+    patch_rows, patch_weights, patch_valid = patch
+    corner_values = stacked[patch_rows]  # [patch_size, 4, n_columns].
+    values = jnp.sum(corner_values * patch_weights[..., None], axis=1)
+    return jnp.where(patch_valid[:, None], values, jnp.nan)
+
+  return jax.lax.map(interpolate_patch, (rows, weights, valid))
+
+
 @jax.tree_util.register_static
 @dataclasses.dataclass(frozen=True)
 class LonLatToSwathInterpolator:
@@ -814,6 +847,185 @@ class LonLatToSwathInterpolator:
         f.untag(source_grid), neighbors_cache[source_grid]
     )
 
+  def _interpolate_fields_per_field(
+      self,
+      fields: Mapping[str, cx.Field],
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+  ) -> dict[str, cx.Field]:
+    """Interpolates `fields` individually, sharing neighbors per grid."""
+    neighbors_cache: dict[coordinates.LonLatGrid, _GridNeighbors[cx.Field]] = {}
+    return {
+        k: self._interpolate_field_with_cache(
+            v, lon_query, lat_query, neighbors_cache
+        )
+        for k, v in fields.items()
+    }
+
+  def _interpolate_stacked(
+      self,
+      fields: Mapping[str, cx.Field],
+      grid: coordinates.LonLatGrid,
+      patch: coordinates.PatchCoordinate,
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+  ) -> dict[str, cx.Field]:
+    """Interpolates `fields` on `grid` with a common dtype via row gathers.
+
+    Stacks all fields sharing `(grid, dtype)` into a single `[n_nodes,
+    n_columns]` matrix so the backward scatter-add operates on whole rows one
+    patch at a time, bounding temporary HBM to a single patch on TPU:
+
+    1. Flatten each field's non-grid dimensions into columns and concatenate
+       them along the column axis into `[n_nodes, n_columns]`.
+    2. Order query fields with `patch` last and compute the 4 flattened corner
+       row indices, bilinear weights, and validity mask once for `grid`.
+    3. Gather and combine the 4 corner rows one patch at a time with
+       `_interpolate_patches`.
+    4. Slice the resulting columns back into `cx.Field`s matching each field's
+       output coordinates and dimension order.
+
+    Args:
+      fields: Eligible `cx.Field`s sharing `grid` and a common dtype, with no
+        positional axes or dimensions shared with the query.
+      grid: Common source `LonLatGrid` of `fields`.
+      patch: `PatchCoordinate` extracted from `lon_query`, used as the unit of
+        work for per-patch mapping.
+      lon_query: Query longitudes.
+      lat_query: Query latitudes.
+
+    Returns:
+      Dict mapping each key in `fields` to its interpolated `cx.Field`.
+    """
+    # 1. Stack all fields' non-grid dimensions into a [n_nodes, n_columns] slab.
+    columns = {
+        k: cx.get_coordinate_part(
+            f, *(d for d in f.named_dims if d not in grid.dims)
+        )
+        for k, f in fields.items()
+    }
+    n_nodes = math.prod(grid.shape)
+    stacked = jnp.concatenate(
+        [
+            jnp.asarray(f.order_as(grid, ...).data).reshape(n_nodes, -1)
+            for f in fields.values()
+        ],
+        axis=1,
+    )
+
+    # 2. Order queries with `patch` last and precompute flat 4-corner indices.
+    lon_patches = lon_query.order_as(..., patch)
+    lat_patches = lat_query.order_as(..., patch)
+    query_coord = lon_patches.coordinate
+    n_lat = grid.shape[1]
+
+    def corners(
+        neighbors: _GridNeighbors[jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+      rows = neighbors.x_indices[:, None] * n_lat + neighbors.y_indices
+      weights = neighbors.bilinear_weights()
+      return rows.ravel(), weights.ravel(), neighbors.valid
+
+    corners_fn = cx.cmap(corners, out_axes=(*query_coord.dims, ...))
+    rows, weights, valid = corners_fn(
+        self._precompute_neighbors(grid, lon_patches, lat_patches)
+    )
+
+    # 3. Interpolate whole rows one patch at a time via `jax.lax.map`.
+    patches_shape = (-1, math.prod(patch.shape))
+    values = _interpolate_patches(
+        stacked,
+        rows.unwrap(query_coord).reshape(*patches_shape, 4),
+        weights.unwrap(query_coord).reshape(*patches_shape, 4),
+        valid.unwrap(query_coord).reshape(patches_shape),
+    )
+
+    # 4. Unpack column slices back onto each field's target coordinates.
+    outputs = {}
+    start = 0
+    for k, f in fields.items():
+      stop = start + math.prod(columns[k].shape)
+      field_values = values[..., start:stop].reshape(
+          query_coord.shape + columns[k].shape
+      )
+      out_coord = cx.coords.replace_axes(
+          f.coordinate, grid, lon_query.coordinate
+      )
+      outputs[k] = cx.field(field_values, query_coord, columns[k]).order_as(
+          out_coord
+      )
+      start = stop
+    return outputs
+
+  def _interpolate_fields(
+      self,
+      fields: Mapping[str, cx.Field],
+      lon_query: cx.Field,
+      lat_query: cx.Field,
+  ) -> dict[str, cx.Field]:
+    """Interpolates `fields`, using stacked row gathers where eligible.
+
+    Routes eligible bilinear (`skipna=False`) `PatchCoordinate` queries through
+    `_interpolate_stacked` grouped by `(LonLatGrid, dtype)`, and falls back to
+    `_interpolate_fields_per_field` for unsupported methods, non-patch queries,
+    or fields with positional or query-overlapping dimensions.
+
+    Args:
+      fields: Mapping of field names to `cx.Field`s to interpolate.
+      lon_query: Query longitudes.
+      lat_query: Query latitudes.
+
+    Returns:
+      Dict mapping each key in `fields` to its interpolated `cx.Field` (or
+      original field when `skip_missing=True` and no `LonLatGrid` is present),
+      preserving the key order of `fields`.
+    """
+    # Stacked row gathers only implement standard bilinear interpolation without
+    # per-corner NaN weight renormalization.
+    if self.method != 'bilinear' or self.skipna:
+      return self._interpolate_fields_per_field(fields, lon_query, lat_query)
+    # Per-patch `jax.lax.map` chunking requires a `PatchCoordinate` on queries.
+    try:
+      patch = cx.coords.extract(
+          lon_query.coordinate, coordinates.PatchCoordinate
+      )
+    except ValueError:
+      return self._interpolate_fields_per_field(fields, lon_query, lat_query)
+
+    self._validate_queries(lon_query, lat_query)
+    query_dims = set(lon_query.dims)
+    outputs: dict[str, cx.Field] = {}
+    stacked_groups: dict[
+        tuple[coordinates.LonLatGrid, typing.Dtype], dict[str, cx.Field]
+    ] = {}
+    fallback_fields: dict[str, cx.Field] = {}
+    for k, f in fields.items():
+      try:
+        grid = cx.coords.extract(f.coordinate, coordinates.LonLatGrid)
+      except ValueError:
+        if self.skip_missing:
+          outputs[k] = f
+          continue
+        raise
+      column_dims = tuple(d for d in f.named_dims if d not in grid.dims)
+      # Fields with unnamed positional axes or dims shared with the query (e.g.
+      # a per-patch axis) cannot be stacked as independent columns broadcast
+      # against the full query; handle them via the per-field path.
+      if f.positional_shape or set(column_dims) & query_dims:
+        fallback_fields[k] = f
+      else:
+        stacked_groups.setdefault((grid, f.dtype), {})[k] = f
+
+    for (grid, _), group in stacked_groups.items():
+      outputs |= self._interpolate_stacked(
+          group, grid, patch, lon_query, lat_query
+      )
+    if fallback_fields:
+      outputs |= self._interpolate_fields_per_field(
+          fallback_fields, lon_query, lat_query
+      )
+    return {k: outputs[k] for k in fields}
+
   def interpolate_field(
       self,
       f: cx.Field,
@@ -821,7 +1033,7 @@ class LonLatToSwathInterpolator:
       lat_query: cx.Field,
   ) -> cx.Field:
     """Interpolates Field `f` on LonLatGrid onto `(lon_query, lat_query)`."""
-    return self._interpolate_field_with_cache(f, lon_query, lat_query, {})
+    return self._interpolate_fields({'f': f}, lon_query, lat_query)['f']
 
   @overload
   def __call__(
@@ -868,13 +1080,7 @@ class LonLatToSwathInterpolator:
           ' inputs and lon_query/lat_query were not provided explicitly.'
       )
 
-    neighbors_cache: dict[coordinates.LonLatGrid, _GridNeighbors[cx.Field]] = {}
-    outputs = {
-        k: self._interpolate_field_with_cache(
-            v, lon_query, lat_query, neighbors_cache
-        )
-        for k, v in inputs_copy.items()
-    }
+    outputs = self._interpolate_fields(inputs_copy, lon_query, lat_query)
     if self.include_query_fields_in_output:
       outputs[self.lon_query_key] = lon_query
       outputs[self.lat_query_key] = lat_query

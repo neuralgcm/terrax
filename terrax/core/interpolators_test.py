@@ -14,10 +14,13 @@
 
 """Tests for interpolation routines."""
 
+import functools
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import coordax as cx
 import jax
+import jax.numpy as jnp
 import numpy as np
 from terrax.core import coordinates
 from terrax.core import interpolators
@@ -604,6 +607,200 @@ class InterpolatorsTest(parameterized.TestCase):
           f, lon_s, lat_s, center_lon, cx.field(center_lat)
       )
       cx.testing.assert_fields_allclose(out.isel(patch_index=i), expected)
+
+
+def _interpolate_arrays(
+    interpolator: interpolators.LonLatToSwathInterpolator,
+    values: dict[str, jax.Array],
+    coords: dict[str, cx.Coordinate],
+    lon_query: cx.Field,
+    lat_query: cx.Field,
+) -> dict[str, jax.Array]:
+  """Returns `interpolator` outputs for fields with `values` on `coords`."""
+  fields = {k: cx.field(v, coords[k]) for k, v in values.items()}
+  outputs = interpolator(fields, lon_query, lat_query)
+  return {k: outputs[k].data for k in values}
+
+
+class _PerFieldSwathInterpolator(interpolators.LonLatToSwathInterpolator):
+  """Reference subclass forcing the per-field gather path."""
+
+  def _interpolate_fields(self, fields, lon_query, lat_query):
+    return self._interpolate_fields_per_field(fields, lon_query, lat_query)
+
+
+class LonLatToSwathInterpolatorStackedTest(parameterized.TestCase):
+  """Tests stacked per-patch row gathers in `LonLatToSwathInterpolator`."""
+
+  @parameterized.named_parameters(
+      dict(testcase_name='patch_last', patch_first=False),
+      dict(testcase_name='patch_first', patch_first=True),
+  )
+  def test_stacked_matches_per_field_values_and_vjp(self, patch_first: bool):
+    grid = coordinates.LonLatGrid.TL31()
+    sigma = cx.SizedAxis('sigma', 4)
+    satellite = cx.LabeledAxis('satellite', np.array([224, 225]))
+    patch_index = cx.SizedAxis('patch_index', 2)
+    swath = coordinates.SwathPatch(
+        fov=5, scanlines=6, max_scan_angle=52.0, satellite_altitude_km=824.0
+    )
+    rng = np.random.default_rng(11)
+    patch_last = cx.coords.compose(satellite, patch_index, swath)
+    lon = rng.uniform(0.0, 360.0, patch_last.shape).astype(np.float32)
+    lat = rng.uniform(-75.0, 75.0, patch_last.shape).astype(np.float32)
+    # A scanline of NaN queries, and queries across the longitude wrap and
+    # beyond the outermost grid latitudes (about 85.8 degrees on TL31).
+    lon[0, 1, -1, :] = np.nan
+    lat[0, 1, -1, :] = np.nan
+    lon[1, 0, 0, :] = [0.0, 359.9, 360.0, 0.1, 180.0]
+    lat[1, 0, 0, :] = [89.9, -89.9, 0.0, 87.0, -87.0]
+    if patch_first:
+      query_coord = cx.coords.compose(swath, satellite, patch_index)
+    else:
+      query_coord = patch_last
+    lon_query = cx.field(lon, patch_last).order_as(query_coord)
+    lat_query = cx.field(lat, patch_last).order_as(query_coord)
+
+    coords = {
+        'surface': grid,
+        'profile': cx.coords.compose(sigma, grid),
+        'profile_last': cx.coords.compose(grid, sigma),
+    }
+    values = {
+        k: rng.normal(size=c.shape).astype(np.float32)
+        for k, c in coords.items()
+    }
+    ref = _PerFieldSwathInterpolator()
+    stacked = interpolators.LonLatToSwathInterpolator()
+    interpolate_ref = functools.partial(
+        _interpolate_arrays,
+        ref,
+        coords=coords,
+        lon_query=lon_query,
+        lat_query=lat_query,
+    )
+    interpolate_stacked = functools.partial(
+        _interpolate_arrays,
+        stacked,
+        coords=coords,
+        lon_query=lon_query,
+        lat_query=lat_query,
+    )
+    assert_allclose = functools.partial(
+        np.testing.assert_allclose, rtol=1e-5, atol=1e-6
+    )
+
+    with self.subTest('values'):
+      fields = {k: cx.field(v, coords[k]) for k, v in values.items()}
+      expected = ref(fields, lon_query, lat_query)
+      actual = stacked(fields, lon_query, lat_query)
+      self.assertEqual(list(actual), list(expected))
+      for k in expected:
+        cx.testing.assert_fields_allclose(
+            actual[k], expected[k], rtol=1e-6, atol=1e-6
+        )
+      self.assertTrue(np.isnan(expected['surface'].data).any())
+
+    with self.subTest('vjp'):
+      expected_out, expected_vjp = jax.vjp(interpolate_ref, values)
+      actual_out, actual_vjp = jax.vjp(interpolate_stacked, values)
+      cotangents = jax.tree.map(
+          lambda x: rng.normal(size=x.shape).astype(np.float32), expected_out
+      )
+      (actual_grads,) = actual_vjp(cotangents)
+      (expected_grads,) = expected_vjp(cotangents)
+      jax.tree.map(assert_allclose, actual_out, expected_out)
+      jax.tree.map(assert_allclose, actual_grads, expected_grads)
+      for grad in actual_grads.values():
+        self.assertTrue(np.all(np.isfinite(grad)))
+
+    def member_vjp(interpolate, member_values, member_cotangents):
+      return jax.vjp(interpolate, member_values)[1](member_cotangents)[0]
+
+    ensemble_values = jax.tree.map(
+        lambda x: rng.normal(size=(3, *x.shape)).astype(np.float32), values
+    )
+    ensemble_cotangents = jax.tree.map(
+        lambda x: rng.normal(size=x.shape).astype(np.float32),
+        jax.vmap(interpolate_ref)(ensemble_values),
+    )
+
+    with self.subTest('vjp_of_ensemble_vmap'):
+      _, expected_vjp = jax.vjp(jax.vmap(interpolate_ref), ensemble_values)
+      _, actual_vjp = jax.vjp(jax.vmap(interpolate_stacked), ensemble_values)
+      jax.tree.map(
+          assert_allclose,
+          actual_vjp(ensemble_cotangents),
+          expected_vjp(ensemble_cotangents),
+      )
+
+    with self.subTest('ensemble_vmap_of_vjp'):
+      expected = jax.vmap(functools.partial(member_vjp, interpolate_ref))(
+          ensemble_values, ensemble_cotangents
+      )
+      actual = jax.vmap(functools.partial(member_vjp, interpolate_stacked))(
+          ensemble_values, ensemble_cotangents
+      )
+      jax.tree.map(assert_allclose, actual, expected)
+
+  def test_stacked_single_field_skip_missing_mixed_dtypes_and_fallbacks(self):
+    grid = coordinates.LonLatGrid.TL31()
+    swath = coordinates.SwathPatch(
+        fov=4, scanlines=3, max_scan_angle=52.0, satellite_altitude_km=824.0
+    )
+    rng = np.random.default_rng(0)
+    lon_query = cx.field(rng.uniform(0.0, 360.0, swath.shape), swath)
+    lat_query = cx.field(rng.uniform(-80.0, 80.0, swath.shape), swath)
+    values = rng.normal(size=grid.shape)
+    f32_field = cx.field(values.astype(np.float32), grid)
+    bf16_field = cx.field(values.astype(jnp.bfloat16), grid)
+    scalar_field = cx.field(np.float32(3.0))
+    ref = _PerFieldSwathInterpolator(
+        skip_missing=True, include_query_fields_in_output=True
+    )
+    stacked = interpolators.LonLatToSwathInterpolator(
+        skip_missing=True, include_query_fields_in_output=True
+    )
+
+    with self.subTest('single_field'):
+      cx.testing.assert_fields_allclose(
+          stacked(f32_field, lon_query, lat_query),
+          ref(f32_field, lon_query, lat_query),
+          rtol=1e-6,
+          atol=1e-6,
+      )
+
+    with self.subTest('skip_missing_and_mixed_dtypes'):
+      inputs = {
+          'f32': f32_field,
+          'scalar': scalar_field,
+          'bf16': bf16_field,
+          'longitude': lon_query,
+          'latitude': lat_query,
+      }
+      expected = ref(inputs)
+      actual = stacked(inputs)
+      self.assertEqual(list(actual), list(expected))
+      for k in expected:
+        self.assertEqual(actual[k].dtype, expected[k].dtype)
+        cx.testing.assert_fields_allclose(
+            actual[k], expected[k], rtol=1e-6, atol=1e-6
+        )
+
+    with self.subTest('fallback_for_overlapping_query_dims'):
+      patch_index = cx.SizedAxis('patch_index', 2)
+      query_coord = cx.coords.compose(patch_index, swath)
+      lon_q = cx.field(np.full(query_coord.shape, 10.0), query_coord)
+      lat_q = cx.field(np.full(query_coord.shape, 5.0), query_coord)
+      overlapping = cx.field(
+          np.ones(patch_index.shape + grid.shape), patch_index, grid
+      )
+      cx.testing.assert_fields_allclose(
+          stacked(overlapping, lon_q, lat_q),
+          ref(overlapping, lon_q, lat_q),
+          rtol=1e-6,
+          atol=1e-6,
+      )
 
 
 if __name__ == '__main__':
