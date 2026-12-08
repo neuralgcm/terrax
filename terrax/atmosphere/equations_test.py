@@ -356,6 +356,18 @@ class PrimitiveEquationsTest(parameterized.TestCase):
       for k, v in next_state.items():
         self.assertTrue(np.all(np.isfinite(v.data)), msg=f'{k} not finite')
 
+    with self.subTest('predictor_stage_kwarg'):
+      dt = self._nondim_minutes(30)
+      dep = sl_pe.departure_points(sl_pe.nodal_velocities(state), dt)
+      chex.assert_trees_all_equal(
+          sl_pe.semi_lagrangian_transport(state, dep, predictor_stage=True),
+          sl_pe.semi_lagrangian_transport(state, dep, predictor_stage=False),
+      )
+      chex.assert_trees_all_equal(
+          composed.semi_lagrangian_transport(state, dep, predictor_stage=True),
+          composed.semi_lagrangian_transport(state, dep, predictor_stage=False),
+      )
+
   @parameterized.named_parameters(
       dict(
           testcase_name='sigma',

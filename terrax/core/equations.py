@@ -167,8 +167,16 @@ class ComposedSemiLagrangianODE(SemiLagrangianImplicitExplicitODE):
     )
 
   def semi_lagrangian_transport(
-      self, x: dict[str, cx.Field], departure: typing.Pytree
+      self,
+      x: dict[str, cx.Field],
+      departure: typing.Pytree,
+      *,
+      predictor_stage: bool = False,
   ) -> dict[str, cx.Field]:
+    # Composed `ExplicitODE` forcings are evaluated on the predictor state and
+    # may read any transported field, so `predictor_stage` is intentionally
+    # ignored and the full state is always transported.
+    del predictor_stage
     return self.semi_lagrangian_equation.semi_lagrangian_transport(x, departure)
 
   def __init_subclass__(cls, **kwargs):
