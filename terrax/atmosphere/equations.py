@@ -548,8 +548,11 @@ class SemiLagrangianPrimitiveEquations(
       self,
       state: dict[str, cx.Field],
       departure: primitive_equations.PrimitiveDeparturePoints,
+      *,
+      predictor_stage: bool = False,
   ) -> dict[str, cx.Field]:
     """Remaps state-like `state` from `departure` to arrival points."""
+    del predictor_stage
     return self._from_primitive_equations_state(
         self.primitive_equation.semi_lagrangian_transport(
             self._to_primitive_equations_state(state), departure
