@@ -19,6 +19,7 @@ wandb is an optional dependency: install it with `pip install "terrax[wandb]"`.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import contextlib
 import dataclasses
 import logging
 import os
@@ -33,7 +34,7 @@ from fiddle import printing
 from terrax.training import trainer
 
 if TYPE_CHECKING:
-  import wandb  # pylint: disable=g-bad-import-order
+  import wandb  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 
 WANDB_STEP_KEY = 'trainer/step'
@@ -108,7 +109,7 @@ def wandb_config_record(config: fdl.Buildable) -> dict[str, Any]:
     ):
       record[key] = list(value)
       kept_whole.append(path)
-    elif not isinstance(value, (fdl.Buildable, tuple, list, Mapping)):
+    elif not daglish.is_traversable_type(type(value)):
       record[key] = repr(value)
   return record
 
@@ -131,11 +132,12 @@ def wandb_directory(experiment_dir: str) -> str:
 
 
 def _wandb_run_id(experiment_dir: str) -> str:
-  """Returns the wandb run id stored in `experiment_dir`, creating it if new."""
+  """Returns the wandb run id in `experiment_dir`, made if missing or empty."""
   # Stored so that a run relaunched into `experiment_dir` resumes its wandb run.
   path = epath.Path(experiment_dir) / WANDB_RUN_ID_FILE
-  if path.exists():
-    return path.read_text().strip()
+  run_id = path.read_text().strip() if path.exists() else ''
+  if run_id:
+    return run_id
   path.parent.mkdir(parents=True, exist_ok=True)
   run_id = secrets.token_hex(8)
   path.write_text(run_id)
@@ -159,7 +161,7 @@ def start_wandb_run(
     name: str,
     extra_config: Mapping[str, Any] | None = None,
     tags: Sequence[str] = (),
-) -> wandb.Run:
+) -> contextlib.AbstractContextManager[wandb.Run | None]:
   """Starts or resumes the wandb run for `experiment_dir` on the coordinator.
 
   Args:
@@ -173,7 +175,8 @@ def start_wandb_run(
     tags: wandb run tags.
 
   Returns:
-    The wandb run, to be used as a context manager around training.
+    A context manager around training: the wandb run on the coordinator, and
+    one yielding `None` on other hosts.
   """
   wandb = _import_wandb()  # pylint: disable=redefined-outer-name
   if not experiment_dir:
@@ -182,6 +185,9 @@ def start_wandb_run(
   reserved = sorted(set(extra_config) & set(_WANDB_RESERVED_CONFIG_KEYS))
   if reserved:
     raise ValueError(f'extra_config may not contain the keys {reserved}.')
+  # Only the coordinator saves online metrics, so only it needs a run.
+  if not trainer.is_coordinator():
+    return contextlib.nullcontext()
   directory = wandb_directory(experiment_dir)
   os.makedirs(directory, exist_ok=True)
   run = wandb.init(
@@ -198,9 +204,18 @@ def start_wandb_run(
           **extra_config,
       },
   )
-  # Plots metrics against the trainer's step rather than wandb's, so steps
-  # repeated after restoring a checkpoint or a NaN rollback are not dropped.
-  run.define_metric(WANDB_STEP_KEY)
-  run.define_metric('*', step_metric=WANDB_STEP_KEY)
-  _save_wandb_fiddle_config(run, config)
+  # Finishes the run on failure, since the caller's `with` has not started.
+  try:
+    # Plots metrics against the trainer's step rather than wandb's, so steps
+    # repeated after restoring a checkpoint or a NaN rollback are not dropped.
+    run.define_metric(WANDB_STEP_KEY)
+    run.define_metric('*', step_metric=WANDB_STEP_KEY)
+    # A disabled run has no files directory to save the config to.
+    if run.disabled:
+      logging.warning('W&B is disabled; this run will not be logged.')
+    else:
+      _save_wandb_fiddle_config(run, config)
+  except BaseException:
+    run.finish(exit_code=1)
+    raise
   return run

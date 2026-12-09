@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections
 import importlib.util
 import os
 import shutil
@@ -36,24 +37,25 @@ def _skip_without_wandb(test_case):
 _WANDB_OFFLINE = {'WANDB_MODE': 'offline', 'WANDB_SILENT': 'true'}
 
 
-def _stepper(dt, names):
+def _shared(dt, names):
   return dt, names
 
 
-def _components(model, forcing, dt, offset, levels):
-  return model, forcing, dt, offset, levels
+def _components(model, forcing, dt, offset, levels, mesh_shape):
+  return model, forcing, dt, offset, levels, mesh_shape
 
 
 def _wandb_config() -> fdl.Config:
   """Returns a config with a sub-config shared by two parents."""
-  stepper = fdl.Config(_stepper, dt=1800.0, names=('temperature', 'salinity'))
+  shared = fdl.Config(_shared, dt=1800.0, names=('temperature', 'salinity'))
   return fdl.Config(
       _components,
-      model=stepper,
-      forcing=stepper,
+      model=shared,
+      forcing=shared,
       dt=1800.0,
       offset=np.timedelta64(1, 'D'),
       levels=((0, 5), (5, 15)),
+      mesh_shape=collections.OrderedDict(x=2, y=1),
   )
 
 
@@ -82,8 +84,30 @@ class WandbTrackingTest(absltest.TestCase):
       self.assertEqual(relaunched.id, first_id)
     with self._start(self.create_tempdir().full_path) as other:
       self.assertNotEqual(other.id, first_id)
+    # An empty run id file, as left by an interrupted write, is replaced.
+    interrupted = self.create_tempdir()
+    run_id_file = interrupted.create_file(
+        wandb_tracking.WANDB_RUN_ID_FILE, content=''
+    )
+    with self._start(interrupted.full_path) as replaced:
+      self.assertTrue(replaced.id)
+    self.assertEqual(run_id_file.read_text(), replaced.id)
 
-  def test_start_wandb_run_records_config(self):
+  def test_only_coordinator_starts_a_run(self):
+    self.enter_context(
+        mock.patch.object(trainer, 'is_coordinator', return_value=False)
+    )
+    with mock.patch('wandb.init') as init:
+      with self._start() as run:
+        self.assertIsNone(run)
+    init.assert_not_called()
+    self.assertFalse(
+        os.path.exists(
+            os.path.join(self.experiment_dir, wandb_tracking.WANDB_RUN_ID_FILE)
+        )
+    )
+
+  def test_start_wandb_run(self):
     sources = {'terrax': {'commit': 'b' * 40}}
     with self._start(extra_config={'sources': sources}, tags=['debug']) as run:
       self.assertEqual(run.config['trainer']['dt'], 1800.0)
@@ -93,6 +117,25 @@ class WandbTrackingTest(absltest.TestCase):
           run.dir, wandb_tracking.WANDB_FIDDLE_CONFIG_FILE
       )
       self.assertTrue(os.path.exists(fiddle_config_path))
+    import wandb  # pylint: disable=g-import-not-at-top
+
+    # A run that fails to start is finished rather than left active.
+    with mock.patch.object(
+        wandb_tracking,
+        '_save_wandb_fiddle_config',
+        side_effect=RuntimeError('Failed.'),
+    ):
+      with self.assertRaises(RuntimeError):
+        self._start()
+    self.assertIsNone(wandb.run)
+    # A disabled run has no files directory, so it saves no config file.
+    # wandb reads its environment once per session, so restart it around this.
+    wandb.teardown()
+    self.addCleanup(wandb.teardown)
+    with mock.patch.dict(os.environ, {'WANDB_MODE': 'disabled'}):
+      with self.assertLogs(level='WARNING'):
+        with self._start() as run:
+          self.assertTrue(run.disabled)
 
   def test_metrics_saver_logs_each_split_and_optional_json(self):
     metrics_dir = os.path.join(self.experiment_dir, 'metrics')
@@ -140,6 +183,8 @@ class WandbTrackingTest(absltest.TestCase):
             'offset': repr(np.timedelta64(1, 'D')),
             'levels[0]': [0, 5],
             'levels[1]': [5, 15],
+            # Not traversed by daglish, unlike a dict.
+            'mesh_shape': repr(collections.OrderedDict(x=2, y=1)),
         },
     )
 
