@@ -2085,8 +2085,8 @@ class RolloutTrainer:
         auto_restart = AutoRestart()
 
       old_schedule_idx = schedule_idx
-      schedule_idx = np.sum(  # compute which leg of the schedule we are at.
-          step >= np.asarray(self._train_schedule_boundaries)
+      schedule_idx = int(  # compute which leg of the schedule we are at.
+          np.sum(step >= np.asarray(self._train_schedule_boundaries))
       )
       if schedule_idx != old_schedule_idx:
         del train_iter, train_step_fn  # let gc pick no longer needed buffers.
@@ -2094,7 +2094,7 @@ class RolloutTrainer:
             train_iter,
             train_step_fn,
             evaluation_fns,
-        ) = self.build_train_and_eval_iterators(schedule_idx)  # pyrefly: ignore[bad-argument-type]
+        ) = self.build_train_and_eval_iterators(schedule_idx)
 
       # save checkpoint
       if start_step == 0 or step > start_step:

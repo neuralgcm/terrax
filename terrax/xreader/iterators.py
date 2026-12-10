@@ -441,8 +441,8 @@ def training_iterator(
     read_options = grain.ReadOptions(num_threads=1, prefetch_buffer_size=2)
 
   rng = np.random.default_rng(seed)
-  global_seed = rng.integers(2**32)
-  window_seed = rng.integers(2**32)
+  global_seed = int(rng.integers(2**32))
+  window_seed = int(rng.integers(2**32))
 
   # Our strategy of emitting multiple examples per block means that we need to
   # drop into Grain's lower-level Dataset API.
@@ -451,7 +451,7 @@ def training_iterator(
   # fetching it all at once.
   dataset = grain.MapDataset.source(grain_source)
   dataset = dataset[shard_index::shard_count]
-  dataset = dataset.shuffle(global_seed)  # pyrefly: ignore[bad-argument-type]
+  dataset = dataset.shuffle(global_seed)
   dataset = dataset.repeat(num_epochs)
   dataset = dataset.to_iter_dataset(read_options=read_options)
   dataset = dataset.map(functools.partial(_split_block, sample_dim))
@@ -462,7 +462,7 @@ def training_iterator(
     dataset = grain.experimental.WindowShuffleIterDataset(
         dataset,
         window_size=shuffle_window,
-        seed=window_seed,  # pyrefly: ignore[bad-argument-type]
+        seed=window_seed,
     )
 
   return dataset

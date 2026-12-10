@@ -148,7 +148,7 @@ class DynamicInputs(abc.ABC, Generic[XarrayData]):
   @abc.abstractmethod
   def get_forecast(self, init_time: np.datetime64) -> _Forecast[XarrayData]:
     """Returns a forecast of dynamic inputs for a fixed initial time."""
-    return NotImplementedError()  # pyrefly: ignore[bad-return]
+    raise NotImplementedError()
 
 
 @dataclasses.dataclass(frozen=True)

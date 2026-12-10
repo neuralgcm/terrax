@@ -286,7 +286,7 @@ def tag_module_state(
 
 
 def _are_certainly_disjoint_predicates(
-    p1: nnx.Predicate, p2: nnx.Predicate  # pyrefly: ignore[missing-attribute]
+    p1: nnx.filterlib.Predicate, p2: nnx.filterlib.Predicate
 ) -> bool:
   """Returns True if we can guarantee that two predicates are disjoint."""
   # Note this implementation assumes deconstruction of p1, some cases can be
@@ -326,7 +326,7 @@ def _are_certainly_disjoint_predicates(
 
 
 def _is_certainly_subset_predicate(
-    p1: nnx.Predicate, p2: nnx.Predicate  # pyrefly: ignore[missing-attribute]
+    p1: nnx.filterlib.Predicate, p2: nnx.filterlib.Predicate
 ) -> bool:
   """Returns True if we can guarantee that p1 is a subset of p2."""
   if isinstance(p2, nnx.filterlib.Everything):
@@ -410,7 +410,7 @@ def is_filter_subset(
 
 
 def _is_type_and_tag_predicate(
-    p: nnx.Predicate,  # pyrefly: ignore[missing-attribute]
+    p: nnx.filterlib.Predicate,
 ) -> bool:
   """Returns True if `p` is built only from type, tag and catch-all filters."""
   if isinstance(p, (nnx.filterlib.Any, nnx.filterlib.All)):

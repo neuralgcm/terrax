@@ -411,7 +411,7 @@ class InferenceRunner:
 
   @property
   def steps_per_unroll(self) -> int:
-    return self.unroll_duration // self.finest_output_freq  # pyrefly: ignore[bad-return]
+    return int(self.unroll_duration // self.finest_output_freq)
 
   @property
   def scan_steps_per_unroll(self) -> int:
@@ -421,15 +421,15 @@ class InferenceRunner:
     `api.unroll_from_advance`, which counts steps at the coarsest of the
     frequencies it is given rather than at the finest.
     """
-    return self.unroll_duration // self.coarsest_output_freq  # pyrefly: ignore[bad-return]
+    return int(self.unroll_duration // self.coarsest_output_freq)
 
   @property
   def max_steps_per_write(self) -> int:
-    return self.write_duration // self.finest_output_freq  # pyrefly: ignore[bad-return]
+    return int(self.write_duration // self.finest_output_freq)
 
   @property
   def steps_per_checkpoint(self) -> int:
-    return self.checkpoint_duration // self.finest_output_freq  # pyrefly: ignore[bad-return]
+    return int(self.checkpoint_duration // self.finest_output_freq)
 
   def _checkpoints_path(self) -> epath.Path:
     # names beginning with __ are reserved for Zarr v3 extensions:
