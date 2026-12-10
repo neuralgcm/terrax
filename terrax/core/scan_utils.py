@@ -75,6 +75,7 @@ def group_by_timedeltas(
     inputs_spec: ConcreteSpecs,
     dt: np.timedelta64 | None = None,
     ref_t0: np.timedelta64 | None = None,
+    extra_dts: Sequence[np.timedelta64] = (),
 ) -> Sequence[tuple[np.timedelta64, ConcreteSpecs]]:
   """Returns input specs grouped by their dt steps in the increasing order."""
   map_coords = functools.partial(jax.tree.map, is_leaf=_is_spec_leaf)
@@ -96,8 +97,10 @@ def group_by_timedeltas(
       raise ValueError(f'Non-uniform TimeDelta found: {timedelta_axis}')
 
   step_to_axis = {_get_step(td): td for td in unique_timedelta_axes}
-  if dt is not None and dt not in step_to_axis:
-    step_to_axis[dt] = None
+  additional_dts = ((dt,) if dt is not None else ()) + tuple(extra_dts)
+  for extra_dt in additional_dts:
+    if not any(extra_dt == step for step in step_to_axis):
+      step_to_axis[extra_dt] = None
   groups = []
   for step, axis in step_to_axis.items():
     # pylint: disable=cell-var-from-loop
@@ -158,6 +161,7 @@ def nested_scan_specs(
     inputs_spec: ConcreteSpecs,
     dt: np.timedelta64 | None = None,
     ref_t0: np.timedelta64 | None = None,
+    extra_dts: Sequence[np.timedelta64] = (),
 ) -> tuple[ConcreteSpecs, ...]:
   """Returns sequence of input spec for `inputs_spec` with nestable timedeltas.
 
@@ -169,18 +173,22 @@ def nested_scan_specs(
   meaning that all timedelta axes must be uniformly spaced and have steps
   that nest inside one another and share a common final timedelta value. If `dt`
   is provided, it is treated as a smallest step in addition to steps present in
-  timedelta axes.
+  timedelta axes. Any `extra_dts` not already present are inserted as empty
+  levels at their sorted cadence positions.
 
   Args:
     inputs_spec: Specification of data with timedelta axes to process.
     dt: Optional numpy timedelta defining the inner-most scan step.
     ref_t0: Optional timedelta to use for step inference of TimeDelta of size 1.
+    extra_dts: Optional additional scan cadences to include in the nesting.
 
   Returns:
     A tuple of input specs, one for each level of the nested scan, ordered from
     innermost to outermost.
   """
-  dt_and_specs = group_by_timedeltas(inputs_spec, dt, ref_t0)
+  dt_and_specs = group_by_timedeltas(
+      inputs_spec, dt, ref_t0, extra_dts=extra_dts
+  )
   _compute_steps_and_validate(
       dt_and_specs, shared_final_leadtime(inputs_spec), ref_t0
   )
@@ -191,6 +199,7 @@ def nested_scan_steps(
     inputs_spec: ConcreteSpecs,
     dt: np.timedelta64 | None = None,
     ref_t0: np.timedelta64 | None = None,
+    extra_dts: Sequence[np.timedelta64] = (),
 ) -> tuple[int, ...]:
   """Returns nested scan lengths from innermost to outermost.
 
@@ -202,12 +211,15 @@ def nested_scan_steps(
     inputs_spec: Specification of data with timedelta axes to process.
     dt: Optional numpy timedelta defining the inner-most scan step.
     ref_t0: Optional timedelta to use for step inference of TimeDelta of size 1.
+    extra_dts: Optional additional scan cadences to include in the nesting.
 
   Returns:
     A tuple of integers representing the number of scan steps for each level,
     from the innermost to the outermost scan.
   """
-  dts_and_specs = group_by_timedeltas(inputs_spec, dt, ref_t0)
+  dts_and_specs = group_by_timedeltas(
+      inputs_spec, dt, ref_t0, extra_dts=extra_dts
+  )
   outer_delta = shared_final_leadtime(inputs_spec)
   return _compute_steps_and_validate(dts_and_specs, outer_delta, ref_t0)
 
@@ -218,6 +230,7 @@ def nest_data_for_scans(
     ref_t0: np.timedelta64 | None = None,
     scan_steps: tuple[int, ...] | None = None,
     scan_specs: tuple[ConcreteSpecs, ...] | None = None,
+    extra_dts: Sequence[np.timedelta64] = (),
 ) -> tuple[InputsLike, ...]:
   """Returns `inputs` partitioned into subsets corresponding to scan nesting.
 
@@ -229,14 +242,16 @@ def nest_data_for_scans(
       `scan_specs` must also be provided.
     scan_specs: Optional tuple of concrete specs for each level. If provided,
       `scan_steps` must also be provided.
+    extra_dts: Optional additional scan cadences to include when inferring
+      `scan_steps` and `scan_specs`.
 
   Returns:
     A tuple of `InputsLike` objects, one for each level of the nested scan.
   """
   in_spec = jax.tree.map(lambda x: x.coordinate, inputs, is_leaf=cx.is_field)
   if scan_steps is None and scan_specs is None:
-    scan_steps = nested_scan_steps(in_spec, dt, ref_t0)
-    scan_specs = nested_scan_specs(in_spec, dt, ref_t0)
+    scan_steps = nested_scan_steps(in_spec, dt, ref_t0, extra_dts=extra_dts)
+    scan_specs = nested_scan_specs(in_spec, dt, ref_t0, extra_dts=extra_dts)
   elif scan_steps is None or scan_specs is None:
     raise ValueError(
         'scan_steps and scan_specs must be either both provided or inferred'

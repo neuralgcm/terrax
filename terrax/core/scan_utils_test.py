@@ -252,6 +252,68 @@ class ScanSpecsUtilsTest(parameterized.TestCase):
     )
     self.assertEqual(actual_scan_specs, expected_scan_specs)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='coarser_than_targets',
+          target_dts=(np.timedelta64(6, 'h'),),
+          extra_dts=(np.timedelta64(12, 'h'),),
+          expected_steps=(6, 2, 2),
+          expected_nonempty_levels=(1,),
+      ),
+      dict(
+          testcase_name='between_targets',
+          target_dts=(np.timedelta64(1, 'h'), np.timedelta64(24, 'h')),
+          extra_dts=(np.timedelta64(8, 'h'),),
+          expected_steps=(8, 3, 1),
+          expected_nonempty_levels=(0, 2),
+      ),
+      dict(
+          testcase_name='already_present_different_unit',
+          target_dts=(np.timedelta64(6, 'h'),),
+          extra_dts=(np.timedelta64(360, 'm'),),
+          expected_steps=(6, 4),
+          expected_nonempty_levels=(1,),
+      ),
+  )
+  def test_nested_scan_with_extra_dts(
+      self, target_dts, extra_dts, expected_steps, expected_nonempty_levels
+  ):
+    dt = np.timedelta64(1, 'h')
+    rollout = np.timedelta64(24, 'h')
+    x = cx.SizedAxis('x', 4)
+    inputs_spec = {}
+    for i, target_dt in enumerate(target_dts):
+      n_steps = int(rollout // target_dt)
+      td = coordinates.TimeDelta(range_from_one(n_steps) * target_dt)
+      inputs_spec[f'v{i}'] = cx.coords.compose(td, x)
+    actual_steps = scan_utils.nested_scan_steps(
+        inputs_spec, dt, ref_t0=np.timedelta64(0, 's'), extra_dts=extra_dts
+    )
+    actual_specs = scan_utils.nested_scan_specs(
+        inputs_spec, dt, ref_t0=np.timedelta64(0, 's'), extra_dts=extra_dts
+    )
+    self.assertEqual(actual_steps, expected_steps)
+    self.assertLen(actual_specs, len(expected_steps))
+    nonempty = tuple(i for i, spec in enumerate(actual_specs) if spec)
+    self.assertEqual(nonempty, expected_nonempty_levels)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='not_congruent_with_target_dt',
+          extra_dt=np.timedelta64(8, 'h'),
+      ),
+      dict(
+          testcase_name='exceeds_rollout',
+          extra_dt=np.timedelta64(48, 'h'),
+      ),
+  )
+  def test_nested_scan_raises_on_incongruent_extra_dt(self, extra_dt):
+    dt = np.timedelta64(1, 'h')
+    td = coordinates.TimeDelta(range_from_one(4) * np.timedelta64(6, 'h'))
+    inputs_spec = {'u': cx.coords.compose(td, cx.SizedAxis('x', 4))}
+    with self.assertRaisesRegex(ValueError, 'deltas are not congruent'):
+      scan_utils.nested_scan_steps(inputs_spec, dt, extra_dts=(extra_dt,))
+
 
 class NestDataForScansUtilsTest(parameterized.TestCase):
   """Tests that nest_data_for_scans correctly formats data for nested scans."""
@@ -367,6 +429,28 @@ class NestDataForScansUtilsTest(parameterized.TestCase):
       scan_utils.nest_data_for_scans(
           inputs, scan_steps=(6,), scan_specs=({}, {})
       )
+
+  def test_nest_data_for_scans_with_extra_dts(self):
+    dt = np.timedelta64(1, 'h')
+    x = cx.SizedAxis('x', 4)
+    fast_td = coordinates.TimeDelta(range_from_one(24) * np.timedelta64(1, 'h'))
+    slow_td = coordinates.TimeDelta(range_from_one(1) * np.timedelta64(24, 'h'))
+    inputs = {
+        'fast': cx.field(np.ones((24, 4)), fast_td, x),
+        'slow': cx.field(np.ones((1, 4)), slow_td, x),
+    }
+    nested = scan_utils.nest_data_for_scans(
+        inputs,
+        dt=dt,
+        ref_t0=np.timedelta64(0, 's'),
+        extra_dts=(np.timedelta64(8, 'h'),),
+    )
+    expected = (
+        {'fast': cx.field(np.ones((1, 3, 8, 4)), None, None, None, x)},
+        {},
+        {'slow': cx.field(np.ones((1, 4)), None, x)},
+    )
+    chex.assert_trees_all_equal(nested, expected)
 
 
 class NestedScanExampleTest(parameterized.TestCase):
