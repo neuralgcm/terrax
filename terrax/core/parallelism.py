@@ -362,7 +362,6 @@ class Mesh:
       Field with sharding constraint applied.
     """
     sharding = self.get_sharding(field.dims, schema)
-    # pyrefly: ignore[bad-argument-type]
     return jax.lax.with_sharding_constraint(field, sharding)
 
   def cmap(

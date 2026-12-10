@@ -343,7 +343,7 @@ def _split_block(sample_dim: str, block_tree: PyTree) -> list[PyTree]:
   for block in block_leaves:
     flat_outputs.append([
         # pylint: disable=cell-var-from-loop
-        jax.tree.map(lambda x: x.isel({sample_dim: s}), block.block)  # pyrefly: ignore[undefined-variable]
+        jax.tree.map(lambda x: x.isel({sample_dim: s}), block.block)
         for s in block.sub_slices
         # pylint: enable=cell-var-from-loop
     ])

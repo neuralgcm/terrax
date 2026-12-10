@@ -796,7 +796,7 @@ class GaussianRandomFieldCore(nnx.Module):
     if sampler is None:
       dist = TruncatedNormalDistribution(-self.clip, self.clip)
       sampler = DistributionSampler(dist, self.core_grid)
-    draw_data = sampler.draw(cx.field(rng)).data  # pyrefly: ignore[bad-argument-type]
+    draw_data = sampler.draw(cx.field(rng)).data
     return self.sample_core_from_draw(draw_data)  # pyrefly: ignore[bad-argument-type]
 
   def sample_core_from_draw(self, draw_data: jax.Array) -> jax.Array:
@@ -834,7 +834,7 @@ class GaussianRandomFieldCore(nnx.Module):
     dinosaur_grid = self.ylm_map.dinosaur_grid
     modal_shape = dinosaur_grid.modal_shape
     return state_core * self.phi + self._sigma_array() * jnp.where(
-        dinosaur_grid.mask, draw_data, jnp.zeros(modal_shape)  # pyrefly: ignore[bad-argument-type]
+        dinosaur_grid.mask, draw_data, jnp.zeros(modal_shape)
     )
 
   @property

@@ -1659,7 +1659,6 @@ def spherical_harmonic_lon_lat_encodings(
   # One-hot modal coefficients of each selected mode: [n_modes, M, L].
   modal_basis = np.zeros((n_modes, *selected.shape), np.float32)
   modal_basis[(np.arange(n_modes), *np.nonzero(selected))] = 1.0
-  # pyrefly: ignore[bad-argument-type]
   return jax.vmap(ylm_map.to_nodal_array)(modal_basis)
 
 

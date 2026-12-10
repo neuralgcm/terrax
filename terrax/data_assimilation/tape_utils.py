@@ -151,7 +151,7 @@ def install_tapes(
       if sampler.sample_coord is None
   ]
   samplers = [x for x in samplers if x[2].sample_coord is not None]
-  keys = jax.random.split(key, max(len(samplers), 1))  # pyrefly: ignore[bad-argument-type]
+  keys = jax.random.split(key, max(len(samplers), 1))
   axis = cx.DummyAxis(tape_axis, length)
   for key, (rp, name, sampler) in zip(keys, samplers):
     assert isinstance(sampler, random_processes.DistributionSampler)

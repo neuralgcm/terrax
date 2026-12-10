@@ -263,7 +263,6 @@ class VariationalAssimilation:
       # the materialized observations regardless.
       aggregating = isinstance(window, windows.AggregatingWindow)
       if aggregating and not materialize:
-        # pyrefly: ignore[attribute-error]
         predictions, aggregates = {}, window.aggregate(model, fixed['targets'])
       else:
         predictions, aggregates = window.predict(model, fixed['targets']), None

@@ -886,7 +886,7 @@ class InferenceRunner:
       outputs_tree = _datatree_rename(outputs_tree, {'timedelta': 'lead_time'})
       trees.append(outputs_tree)
 
-    tree = xarray.map_over_datasets(  # pyrefly: ignore[no-matching-overload]
+    tree = xarray.map_over_datasets(
         lambda *xs: xarray.concat(xs, dim='lead_time'), *trees
     )
     if self.ensemble_size is not None and self.ensemble_batch_size > 1:

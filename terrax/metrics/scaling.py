@@ -703,9 +703,9 @@ class GeneralizedLeadTimeScaler(ScaleFactor):
             f'Expected 1D times in context, got {all_timedeltas.shape=}'
         )
       with _maybe_compile_time_eval(timedelta_now):
-        t = timedelta_now / one_hr_delta  # pyrefly: ignore[unsupported-operation]
+        t = timedelta_now / one_hr_delta
       with _maybe_compile_time_eval(all_timedeltas):
-        all_times = all_timedeltas / one_hr_delta  # pyrefly: ignore[unsupported-operation]
+        all_times = all_timedeltas / one_hr_delta
     else:
       all_timedeltas = time_coord.fields['timedelta']  # pyrefly: ignore[missing-attribute]
       if all_timedeltas.ndim != 1:
@@ -713,7 +713,7 @@ class GeneralizedLeadTimeScaler(ScaleFactor):
             f'Expected 1D timedelta coordinate, got {all_timedeltas.shape=}'
         )
       with jax.ensure_compile_time_eval():
-        all_times = all_timedeltas / one_hr_delta  # pyrefly: ignore[unsupported-operation]
+        all_times = all_timedeltas / one_hr_delta
       t = all_times
 
     with _maybe_compile_time_eval(all_times, *params):

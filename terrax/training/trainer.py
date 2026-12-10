@@ -213,7 +213,7 @@ def _validate_initial_loss_inputs(
   for data_key, variables in query_data_spec.items():
     for var_name, coord in variables.items():
       timedelta = cx.coords.extract(coord, coordinates.TimeDelta)
-      if t0 not in timedelta.deltas:  # pyrefly: ignore[missing-attribute]
+      if t0 not in timedelta.deltas:
         missing.append(f'{data_key}/{var_name}')
   if missing:
     raise ValueError(
@@ -1034,7 +1034,7 @@ class RolloutTrainer:
         rollout_spec, stage.queries_spec
     )
     nested_steps, nested_data_specs = self._get_nested_steps_and_specs(
-        data_spec  # pyrefly: ignore[bad-argument-type]
+        data_spec
     )
     # idx_steps starts with 1 for most frequent and follows the product of
     # nested step frequencies for each subsequent level.
@@ -1618,13 +1618,13 @@ class RolloutTrainer:
     rollout_spec = data_loading.select_query_data(
         rollout_spec, train_stage.queries_spec
     )
-    _, nested_rollout_specs = self._get_nested_steps_and_specs(rollout_spec)  # pyrefly: ignore[bad-argument-type]
+    _, nested_rollout_specs = self._get_nested_steps_and_specs(rollout_spec)
     targets_spec = data_loading.select_targets(
         rollout_spec, train_stage.queries_spec
     )
-    _, nested_targets_spec = self._get_nested_steps_and_specs(targets_spec)  # pyrefly: ignore[bad-argument-type]
+    _, nested_targets_spec = self._get_nested_steps_and_specs(targets_spec)
     full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
-        rollout_spec, train_stage.queries_spec  # pyrefly: ignore[bad-argument-type]
+        rollout_spec, train_stage.queries_spec
     )
     nested_steps, nested_timed_queries_specs = self._get_nested_steps_and_specs(
         full_queries_spec  # pyrefly: ignore[bad-argument-type]
@@ -1804,13 +1804,13 @@ class RolloutTrainer:
     rollout_spec = data_loading.select_query_data(
         rollout_spec, eval_schema.queries_spec
     )
-    _, nested_rollout_specs = self._get_nested_steps_and_specs(rollout_spec)  # pyrefly: ignore[bad-argument-type]
+    _, nested_rollout_specs = self._get_nested_steps_and_specs(rollout_spec)
     targets_spec = data_loading.select_targets(
         rollout_spec, eval_schema.queries_spec
     )
-    _, nested_targets_spec = self._get_nested_steps_and_specs(targets_spec)  # pyrefly: ignore[bad-argument-type]
+    _, nested_targets_spec = self._get_nested_steps_and_specs(targets_spec)
     full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
-        rollout_spec, eval_schema.queries_spec  # pyrefly: ignore[bad-argument-type]
+        rollout_spec, eval_schema.queries_spec
     )
     nested_steps, nested_timed_queries_specs = self._get_nested_steps_and_specs(
         full_queries_spec  # pyrefly: ignore[bad-argument-type]
@@ -2069,7 +2069,7 @@ class RolloutTrainer:
         logging_stream.wait()
         step, experiment_state = self.reinitialize_for_nan_restart(target_step)
         # reset loss and prev_loss to non-NaN value to avoid faulty logging.
-        prev_loss = loss = 1.0  # pyrefly: ignore[unused-variable]
+        prev_loss = loss = 1.0
         if pbar is not None:
           pbar.n = step
           pbar.refresh()
@@ -2249,7 +2249,7 @@ class RolloutTrainer:
     ran_calibrator = False
     for calibrator in self.calibration_modules or ():
       if calibrator.run_on_restore == run_on_restore:
-        self.model = calibrator(  # pyrefly: ignore[bad-assignment]
+        self.model = calibrator(
             self.model, self.data_loader, self.train_schedule
         )
         ran_calibrator = True
