@@ -39,6 +39,7 @@ from terrax.core import parallelism
 from terrax.core import pytree_utils
 from terrax.core import random_processes
 from terrax.core import scan_utils
+from terrax.core import treescope_utils
 from terrax.core import typing
 
 
@@ -292,6 +293,10 @@ class Model(nnx.Module, abc.ABC):
         updated_config, mesh=None
     )
     return model
+
+  def __treescope_root_repr__(self):
+    """Returns a treescope rendering that expands shared submodules once."""
+    return treescope_utils.render_shared_modules_once(self)
 
   def __init_subclass__(cls, **kwargs):
     super().__init_subclass__(pytree=False, **kwargs)
