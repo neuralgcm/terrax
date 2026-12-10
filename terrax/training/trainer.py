@@ -1293,15 +1293,20 @@ class RolloutTrainer:
       ensemble_axis: cx.SizedAxis,
   ) -> api.Model:
     """Initializes a vectorized model for a rollout."""
-    b_model = model.to_vectorized({
+    # Ensemble first, batch around it: the batch axis, which data parallelism
+    # splits across devices, becomes the outer vmap. Batching rules that fold
+    # vmapped axes into one (e.g. convolutions) then put the split axis first,
+    # which XLA can keep split; with the ensemble outer, XLA all-gathers the
+    # batch.
+    e_model = model.to_vectorized({typing.SimulationVariable: ensemble_axis})
+    be_model = e_model.to_vectorized({
         typing.SimulationVariable: batch_axis,
         typing.DynamicInput: batch_axis,
     })
-    b_model.update_dynamic_inputs(dynamic_data)
-    eb_model = b_model.to_vectorized({typing.SimulationVariable: ensemble_axis})
-    eb_model.initialize_random_processes(rng)
-    eb_model.assimilate(init_slice)
-    return eb_model
+    be_model.update_dynamic_inputs(dynamic_data)
+    be_model.initialize_random_processes(rng)
+    be_model.assimilate(init_slice)
+    return be_model
 
   def _get_step_observe_process_fns(self):
     """Returns inner step and observe functions with checkpointing policies."""
