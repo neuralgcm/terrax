@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 import os
 import shutil
 import tempfile
+from unittest import mock
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import coordax as cx
+import fiddle as fdl
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -43,6 +47,7 @@ from terrax.training import data_loading
 from terrax.training import model_calibrators
 from terrax.training import train_utils
 from terrax.training import trainer
+from terrax.training import wandb_tracking
 
 
 class DampingParameterization(nnx.Module):
@@ -1207,6 +1212,33 @@ class TrainerTest(parameterized.TestCase):
     self.assertIn(3, resumed_steps)
     self.assertIn(4, resumed_steps)
 
+  def test_trainer_logs_metrics_to_wandb(self):
+    _skip_without_wandb(self)
+    self.enter_context(
+        mock.patch.dict(
+            os.environ, {'WANDB_MODE': 'offline', 'WANDB_SILENT': 'true'}
+        )
+    )
+    _, all_data = self.create_model_and_data(multiscale=False)
+    rollout_trainer = self._create_coupled_model_trainer(
+        _make_coupled_model(),
+        self._create_data_loader(all_data),
+        self.test_dir,
+        online_metrics_saver=wandb_tracking.WandbMetricsSaver(),
+    )
+    with wandb_tracking.start_wandb_run(
+        fdl.Config(_make_coupled_model),
+        self.test_dir,
+        entity='entity',
+        project='project',
+        name='name',
+    ) as run:
+      rollout_trainer.run_training()
+      self.assertEqual(run.summary[wandb_tracking.WANDB_STEP_KEY], 2)
+      logged = set(run.summary.keys())
+    self.assertTrue(any(key.startswith('train/') for key in logged))
+    self.assertTrue(any(key.startswith('eval/') for key in logged))
+
   @parameterized.named_parameters(
       dict(testcase_name='nested', nested=True),
       dict(testcase_name='flattened', nested=False),
@@ -1349,6 +1381,14 @@ class TrainerTest(parameterized.TestCase):
     )
     rollout_trainer.run_training()
     self.assertTrue(metrics_saver.metrics)
+
+
+def _skip_without_wandb(test_case):
+  """Skips `test_case` with a warning if wandb is not installed."""
+  if importlib.util.find_spec('wandb') is None:
+    message = 'wandb is not installed; skipping W&B tracking tests.'
+    warnings.warn(message)
+    test_case.skipTest(message)
 
 
 if __name__ == '__main__':

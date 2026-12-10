@@ -65,6 +65,9 @@ tests = [
     "chex",
     "pytest",
 ]
+wandb = [
+    "wandb>=0.17.6",
+]
 docs = [
     "furo==2024.4.27",
     "Jinja2==3.1.6",
