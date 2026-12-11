@@ -23,6 +23,7 @@ from terrax.auxiliary import models
 from terrax.core import api
 from terrax.core import data_specs
 from terrax.core import diagnostics as diagnostics_lib
+from terrax.core import testing
 from terrax.core import transforms
 from terrax.core import typing
 
@@ -199,8 +200,11 @@ class LabeledStateModelTest(parameterized.TestCase):
     model.assimilate({'state': {'state_var': x}})
 
     # Advance two steps to fully propagate time t state into the lag buffer
-    model.advance()
-    model.advance()
+    def advance_twice():
+      model.advance()
+      model.advance()
+
+    testing.assert_only_simulation_state_changes(model, advance_twice)
 
     obs = model.observe(
         {'state': {'state_var': s_axis, 'condition_var': s_axis}}
@@ -383,7 +387,9 @@ class WithObservedStateTest(parameterized.TestCase):
     np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, -0.02])
     np.testing.assert_allclose(obs['state']['total'].data, [100.0, 50.0])
 
-    wrapper.advance()
+    # Coupling stages updates and advances the observation model, all of which
+    # is simulation state.
+    testing.assert_only_simulation_state_changes(wrapper, wrapper.advance)
     state = wrapper.observation_models['state'].prognostics.get_value()
     np.testing.assert_allclose(state['prog_total'].data, [9.9, 4.98])
 

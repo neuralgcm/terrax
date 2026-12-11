@@ -30,6 +30,7 @@ from terrax.core import dynamic_io
 from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import random_processes
+from terrax.core import testing
 from terrax.core import transforms as trxt
 from terrax.core import typing
 
@@ -220,6 +221,48 @@ class ModelApiTest(parameterized.TestCase):
           model_population,
       )
       self.assertEqual(obs['prognostics']['population'].coordinate, self.x)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='not_vectorized', vectorized=False),
+      dict(testcase_name='ensemble_vectorized', vectorized=True),
+  )
+  def test_running_model_changes_only_simulation_state(self, vectorized):
+    """Tests that parameters and dynamic inputs are unchanged by a run."""
+    model, inputs, rng = self.model, self.inputs, self.rng
+    model.update_dynamic_inputs(self.dynamic_inputs)
+    if vectorized:
+      model = model.to_vectorized({
+          typing.Prognostic: self.ensemble_axis,
+          typing.Randomness: self.ensemble_axis,
+      })
+      inputs = map_fields(
+          lambda x: x.broadcast_like(
+              cx.coords.compose(self.ensemble_axis, x.coordinate)
+          ),
+          inputs,
+      )
+      rng = self.ensemble_rng
+
+    def run():
+      model.reset_diagnostic_state()
+      model.initialize_random_processes(rng)
+      model.assimilate(inputs)
+      for _ in range(2):
+        model.advance()
+      return model.observe(self.queries)
+
+    observed = testing.assert_only_simulation_state_changes(model, run)
+    # The run did change the simulation state: population grew by random steps.
+    self.assertFalse(
+        np.array_equal(observed['prognostics']['population'].data, 1.0)
+    )
+
+  def test_updating_dynamic_inputs_changes_only_dynamic_inputs(self):
+    testing.assert_only_simulation_state_changes(
+        self.model,
+        lambda: self.model.update_dynamic_inputs(self.dynamic_inputs),
+        allowed_to_change=typing.DynamicInput,
+    )
 
   def test_inference_model_observe_rejects_returned_auxiliary_entries(self):
     model = MockModel(x=self.x, operators={'leaky': AuxiliaryLeakingOperator()})

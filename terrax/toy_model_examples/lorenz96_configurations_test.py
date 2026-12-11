@@ -28,6 +28,7 @@ from terrax.core import checkpointing
 from terrax.core import coordinates
 from terrax.core import module_utils
 from terrax.core import random_processes
+from terrax.core import testing
 from terrax.core import typing
 from terrax.toy_model_examples import lorenz96
 from terrax.toy_model_examples import lorenz96_configurations as configs
@@ -102,6 +103,55 @@ class Lorenz96ConfigurationsTest(parameterized.TestCase):
     model.advance()
     y_next = model.observe({'fast': {'y': cx.coords.compose(k, j)}})
     self.assertFalse(np.allclose(y.data, y_next['fast']['y'].data))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='one_level', builder=configs.one_level_model, kwargs={}
+      ),
+      dict(
+          testcase_name='parameterized_temporal_noise',
+          builder=configs.parameterized_model,
+          kwargs=dict(noise='temporal'),
+      ),
+      dict(
+          testcase_name='parameterized_with_y',
+          builder=configs.parameterized_model,
+          kwargs=dict(y_operator=True, y_noise='spatiotemporal'),
+      ),
+      dict(
+          testcase_name='learned_with_y',
+          builder=configs.learned_model,
+          kwargs=dict(hidden_size=8, y_operator=True),
+      ),
+  )
+  def test_running_model_changes_only_simulation_state(self, builder, kwargs):
+    """Tests that parameters are unchanged by eager and compiled model runs."""
+    model = builder(k_size=12, **kwargs)
+    k = model.k_axis
+    queries = {'slow': {'x': k}}
+    if 'fast' in model.operators:
+      j = lorenz96.ring_axis(configs.J_SIZE, 'j')
+      queries['fast'] = {'y': cx.coords.compose(k, j)}
+    inputs = _slow_inputs(k)
+
+    def run(model):
+      model.reset_diagnostic_state()
+      model.initialize_random_processes(cx.field(jax.random.key(0)))
+      model.assimilate(inputs)
+      for _ in range(2):
+        model.advance()
+      return model.observe(queries)
+
+    for run_fn in [run, nnx.jit(run)]:
+      observed = testing.assert_only_simulation_state_changes(
+          model, lambda fn=run_fn: fn(model)
+      )
+      # The run did change the simulation state.
+      self.assertFalse(
+          np.array_equal(
+              observed['slow']['x'].data, inputs['slow']['x'].data[0]
+          )
+      )
 
   def test_with_y_operator_keeps_core_model(self):
     config = configs.parameterized_model.as_buildable(k_size=12)
