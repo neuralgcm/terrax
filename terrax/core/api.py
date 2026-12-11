@@ -69,13 +69,10 @@ DEFAULT_MODEL_STATE_AXES = nnx.StateAxes({
 class Model(nnx.Module, abc.ABC):
   """Base class for stateful, modular forecast systems.
 
-  Implementations must keep state that changes while the model is run
-  (`assimilate`, `advance`, `observe`) in `typing.SimulationVariable`s, and
-  time-dependent inputs in `typing.DynamicInput`s set by
-  `update_dynamic_inputs`. All other variables must keep their values, since
-  rollouts and `InferenceModel` discard changes made to them. See
-  `typing.SimulationVariable` for details, and
-  `testing.assert_only_simulation_state_changes` to test a model for this.
+  Running a model must change only its simulation state: rollouts and
+  `InferenceModel` discard changes made to other variables. See
+  `typing.SimulationVariable` for the rule, and
+  `testing.assert_only_simulation_state_changes` to test a model for it.
   """
 
   mesh: parallelism.Mesh = nnx.static(

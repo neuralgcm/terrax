@@ -41,9 +41,11 @@ def _snapshot_state(
     module: nnx.Module, state_filter: nnx.filterlib.Filter
 ) -> dict[_Path, _Snapshot]:
   """Returns copies of the values of `module` variables in `state_filter`."""
+  # `nnx.pure` replaces variables by their values and keeps other array leaves.
+  values = nnx.pure(nnx.state(module, state_filter))
   snapshots = {}
-  for path, variable in nnx.to_flat_state(nnx.state(module, state_filter)):
-    leaves, structure = jax.tree.flatten(variable.get_value())
+  for path, value in nnx.to_flat_state(values):
+    leaves, structure = jax.tree.flatten(value)
     snapshots[path] = (structure, [_copy_leaf(leaf) for leaf in leaves])
   return snapshots
 
@@ -73,12 +75,15 @@ def assert_only_simulation_state_changes(
   is run is silently discarded by them (see `typing.SimulationVariable`). This
   check runs `fn` eagerly, where such writes do take effect, and reports them.
 
-  Values are compared bit for bit as JAX arrays, including their dtypes and the
-  structure of pytree values. A NumPy or Python value that an `nnx` transform
-  writes back as an equal JAX array is hence unchanged, while a value that is
-  rewritten with a different dtype is not. `fn` should call compiled code
-  through `nnx` transforms such as `nnx.jit`, which propagate variable updates
-  to `module`.
+  Values are compared bit for bit after conversion to JAX arrays, including
+  their dtypes and the structure of pytree values. A NumPy or Python value that
+  an `nnx` transform writes back as a JAX array is hence unchanged, and
+  differences beyond the precision of JAX arrays (float32 unless x64 is
+  enabled) are not detected. `fn` should call compiled code through `nnx`
+  transforms such as `nnx.jit`, which propagate variable updates to `module`.
+
+  The check passes trivially for a module that has no variables other than
+  those in `allowed_to_change`.
 
   Args:
     module: Module whose state is checked, typically a model.

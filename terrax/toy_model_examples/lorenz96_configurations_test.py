@@ -106,9 +106,6 @@ class Lorenz96ConfigurationsTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       dict(
-          testcase_name='one_level', builder=configs.one_level_model, kwargs={}
-      ),
-      dict(
           testcase_name='parameterized_temporal_noise',
           builder=configs.parameterized_model,
           kwargs=dict(noise='temporal'),

@@ -253,9 +253,7 @@ class ModelApiTest(parameterized.TestCase):
 
     observed = testing.assert_only_simulation_state_changes(model, run)
     # The run did change the simulation state: population grew by random steps.
-    self.assertFalse(
-        np.array_equal(observed['prognostics']['population'].data, 1.0)
-    )
+    self.assertFalse(np.any(observed['prognostics']['population'].data == 1.0))
 
   def test_updating_dynamic_inputs_changes_only_dynamic_inputs(self):
     testing.assert_only_simulation_state_changes(

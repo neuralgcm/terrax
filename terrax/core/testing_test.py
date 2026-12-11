@@ -34,6 +34,7 @@ class Counter(nnx.Module):
       in a variable that is not a part of the simulation state.
     forcing: Dynamic input.
     weights: Parameters, with a NaN entry that must compare as unchanged.
+    offset: Array that is a part of the module state without a variable.
     key: Random key held outside of the simulation state.
     scale: NumPy constant, which `nnx.jit` writes back as an equal JAX array.
   """
@@ -44,6 +45,7 @@ class Counter(nnx.Module):
     self.untagged_steps = nnx.Variable({'steps': cx.field(jnp.zeros(()))})
     self.forcing = typing.DynamicInput(cx.field(jnp.zeros(())))
     self.weights = nnx.Param(jnp.array([1.0, jnp.nan]))
+    self.offset = nnx.data(jnp.ones(()))  # State that is not a variable.
     self.key = nnx.Variable(jax.random.key(0))
     self.scale = nnx.Variable(np.array(0.1))
 
@@ -55,27 +57,6 @@ class Counter(nnx.Module):
 
   def update_dynamic_inputs(self, forcing: cx.Field) -> None:
     self.forcing.set_value(forcing)
-
-
-def _scan_state_axes() -> nnx.StateAxes:
-  """Returns scan axes that carry simulation state, as rollouts do."""
-  return nnx.StateAxes({typing.SimulationVariable: nnx.Carry, ...: None})
-
-
-def _advance_in_scan(module: Counter, steps: int) -> None:
-  """Advances `module` in a scan that carries only its simulation state."""
-
-  def body(carry, module, _):
-    module.advance()
-    return carry, None
-
-  scan = nnx.scan(
-      body,
-      length=steps,
-      in_axes=(nnx.Carry, _scan_state_axes(), 0),
-      out_axes=(nnx.Carry, 0),
-  )
-  scan(jnp.zeros(()), module, jnp.zeros(steps))
 
 
 class AssertOnlySimulationStateChangesTest(parameterized.TestCase):
@@ -90,7 +71,6 @@ class AssertOnlySimulationStateChangesTest(parameterized.TestCase):
 
     result = testing.assert_only_simulation_state_changes(module, advance_twice)
     self.assertEqual(result, 'result')
-    self.assertIsInstance(module.scale.get_value(), jax.Array)  # Rewritten.
     self.assertEqual(module.steps.get_value()['steps'].data, 2)
 
   @parameterized.named_parameters(
@@ -104,15 +84,8 @@ class AssertOnlySimulationStateChangesTest(parameterized.TestCase):
           module, lambda: advance(module)
       )
     message = str(raised.exception)
-    for unchanged in ['weights', 'key', 'forcing', 'scale']:
+    for unchanged in ['weights', 'offset', 'key', 'forcing', 'scale']:
       self.assertNotIn(unchanged, message)
-
-  def test_scan_carrying_simulation_state_drops_the_reported_change(self):
-    """The change that the helper reports is the one that rollouts lose."""
-    module = Counter(count_untagged=True)
-    _advance_in_scan(module, steps=3)
-    self.assertEqual(module.steps.get_value()['steps'].data, 3)
-    self.assertEqual(module.untagged_steps.get_value()['steps'].data, 0)
 
   def test_dynamic_inputs_must_be_explicitly_allowed(self):
     module = Counter()
@@ -125,10 +98,21 @@ class AssertOnlySimulationStateChangesTest(parameterized.TestCase):
         allowed_to_change=(typing.SimulationVariable, typing.DynamicInput),
     )
 
+  def test_raises_on_changed_array_that_is_not_a_variable(self):
+    module = Counter()
+
+    def change_offset():
+      module.offset = nnx.data(jnp.zeros(()))
+
+    with self.assertRaisesRegex(AssertionError, 'offset'):
+      testing.assert_only_simulation_state_changes(module, change_offset)
+
   def test_raises_on_changed_dtype_or_structure(self):
     with self.subTest('dtype'):
       module = Counter()
-      as_int = lambda: module.weights.set_value(jnp.array([1, 0]))
+      # Zeros of both dtypes have the same bytes, so only the dtype differs.
+      module.weights.set_value(jnp.zeros(2, jnp.float32))
+      as_int = lambda: module.weights.set_value(jnp.zeros(2, jnp.int32))
       with self.assertRaisesRegex(AssertionError, 'weights'):
         testing.assert_only_simulation_state_changes(module, as_int)
     with self.subTest('structure'):

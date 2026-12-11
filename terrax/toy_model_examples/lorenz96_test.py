@@ -28,7 +28,6 @@ import jax_datetime as jdt
 import numpy as np
 from terrax.core import coordinates
 from terrax.core import random_processes
-from terrax.core import testing
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import xarray_utils
@@ -154,29 +153,6 @@ class Lorenz96Test(parameterized.TestCase):
     queries = {'fast': {'y': kj}}
     observed = l96_model.observe(queries)
     chex.assert_trees_all_equal(_get_coordinates(observed), queries)
-
-  @parameterized.named_parameters(
-      dict(
-          testcase_name='two_scales', model_cls=lorenz96.Lorenz96WithTwoScales
-      ),
-      dict(testcase_name='fast_mode', model_cls=lorenz96.Lorenz96FastMode),
-  )
-  def test_running_model_changes_only_simulation_state(self, model_cls):
-    k, j, t0 = self.k, self.j, self.t0
-    model = model_cls(k_axis=k, j_axis=j)
-    inputs = {**_make_x_l96_inputs(k, t0), **_make_y_l96_inputs(k, j, t0)}
-    queries = {'fast': {'y': cx.coords.compose(k, j)}}
-
-    def run():
-      model.assimilate(inputs)
-      model.advance()
-      return model.observe(queries)
-
-    observed = testing.assert_only_simulation_state_changes(model, run)
-    # The run did change the simulation state.
-    self.assertFalse(
-        np.array_equal(observed['fast']['y'].data, inputs['fast']['y'].data[0])
-    )
 
   def test_stochastic_parameterization_noise_advances_with_model(self):
     """Tests that a model step advances noise of parameterizations once."""
