@@ -30,6 +30,16 @@ from terrax.core import transforms
 from terrax.core import typing
 
 
+class _FixedValuesSource:
+  """Source of diagnostic values that is not a diagnostic module."""
+
+  def __init__(self, values: dict[str, cx.Field]):
+    self._values = values
+
+  def diagnostic_values(self) -> dict[str, cx.Field]:
+    return self._values
+
+
 class AtmosphereTransformsTest(parameterized.TestCase):
   """Tests atmospheric transforms."""
 
@@ -288,6 +298,88 @@ class AtmosphereTransformsTest(parameterized.TestCase):
       cx.testing.assert_fields_allclose(
           actual[evap_key], cx.field(expected_evap_val, x)
       )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='constrain_precipitation',
+          var_to_constrain='precipitation',
+          var_in=[1.0, -1.0, 0.25, 0.5, 8.0],
+          # precipitation = max(var_in, max(p_plus_e, 0)).
+          expected_precipitation=[1.0, 0.0, 0.25, 1.5, 8.0],
+          # evaporation = p_plus_e - precipitation.
+          expected_evaporation=[-5.0, -0.5, -0.25, 0.0, -2.0],
+      ),
+      dict(
+          testcase_name='constrain_evaporation',
+          var_to_constrain='evaporation',
+          var_in=[-1.0, -2.0, 0.75, -0.5, 1.0],
+          # evaporation = min(var_in, min(p_plus_e, 0)).
+          expected_evaporation=[-4.0, -2.0, 0.0, -0.5, 0.0],
+          # precipitation = p_plus_e - evaporation.
+          expected_precipitation=[0.0, 1.5, 0.0, 2.0, 6.0],
+      ),
+  )
+  def test_constrain_water_budget_with_non_module_source(
+      self,
+      var_to_constrain: str,
+      var_in: list[float],
+      expected_precipitation: list[float],
+      expected_evaporation: list[float],
+  ):
+    x = cx.SizedAxis('x', 5)
+    p_plus_e = cx.field(np.array([-4.0, -0.5, 0.0, 1.5, 6.0]), x)
+    transform = atmos_transforms.ConstrainWaterBudget(
+        p_plus_e_diagnostic=_FixedValuesSource({'p_plus_e': p_plus_e}),
+        var_to_constrain=var_to_constrain,
+        precipitation_key='precipitation',
+        evaporation_key='evaporation',
+        p_plus_e_key='p_plus_e',
+    )
+    other = cx.field(np.arange(5.0), x)
+    actual = transform(
+        {var_to_constrain: cx.field(np.array(var_in), x), 'other': other}
+    )
+    # All values are exactly representable and are combined only by min, max
+    # and a subtraction with an exactly representable result.
+    expected = {
+        'precipitation': cx.field(np.array(expected_precipitation), x),
+        'evaporation': cx.field(np.array(expected_evaporation), x),
+        'other': other,
+    }
+    self.assertSameElements(actual.keys(), expected.keys())
+    for k, v in expected.items():
+      cx.testing.assert_fields_equal(actual[k], v)
+
+  @parameterized.parameters('precipitation', 'evaporation')
+  def test_constrain_water_budget_is_independent_of_source(
+      self, var_to_constrain: str
+  ):
+    x = cx.SizedAxis('x', 16)
+    rng = np.random.default_rng(0)
+    p_plus_e = cx.field(rng.normal(size=16), x)
+    inputs = {var_to_constrain: cx.field(rng.normal(size=16), x)}
+    p_plus_e_key = 'precipitation_plus_evaporation_rate'
+    diagnostic = diagnostics.InstantDiagnostic(
+        extract=lambda *args, **kwargs: {p_plus_e_key: p_plus_e},
+        extract_coords={p_plus_e_key: x},
+    )
+    diagnostic({}, prognostics={})  # call to compute and store values
+    sources = {
+        'module': diagnostic,
+        'non_module': _FixedValuesSource({p_plus_e_key: p_plus_e}),
+    }
+    outputs = {}
+    for name, source in sources.items():
+      # positional, as a `DiagnosticModule` could always be passed.
+      transform = atmos_transforms.ConstrainWaterBudget(
+          source, var_to_constrain, 'precipitation', 'evaporation'
+      )
+      outputs[name] = transform(dict(inputs))
+    chex.assert_trees_all_equal_structs(
+        outputs['module'], outputs['non_module']
+    )
+    for k, v in outputs['module'].items():
+      cx.testing.assert_fields_equal(outputs['non_module'][k], v)
 
 
 if __name__ == '__main__':

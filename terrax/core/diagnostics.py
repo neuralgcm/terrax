@@ -29,6 +29,19 @@ from terrax.core import typing
 Diagnostic = typing.Diagnostic
 
 
+class DiagnosticValuesSource(Protocol):
+  """Protocol for objects that provide diagnostic values.
+
+  Describes the read-only part of the `DiagnosticModule` API, so that consumers
+  of diagnostic values do not need to depend on how the values are computed or
+  stored. Every `DiagnosticModule` satisfies this protocol.
+  """
+
+  def diagnostic_values(self) -> typing.Pytree:
+    """Returns diagnostic values."""
+    ...
+
+
 class DiagnosticModule(nnx.Module, abc.ABC):
   """Base API for diagnostic modules."""
 

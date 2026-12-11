@@ -291,14 +291,16 @@ class ConstrainWaterBudget(transforms.TransformABC):
   be positive.
 
   Attributes:
-    p_plus_e_diagnostic: Diagnostics that computes precipitation + evaporation.
+    p_plus_e_diagnostic: Source of precipitation + evaporation, read by calling
+      its `diagnostic_values` method. Typically a `DiagnosticModule`, but any
+      object that implements `diagnostics.DiagnosticValuesSource` can be used.
     var_to_constrain: Key in inputs to constrain, precipitation or evaporation.
     precipitation_key: Key for precipitation.
     evaporation_key: Key for evaporation.
     p_plus_e_key: Key for precipitation + evaporation in p_plus_e_diagnostic.
   """
 
-  p_plus_e_diagnostic: diagnostics.DiagnosticModule
+  p_plus_e_diagnostic: diagnostics.DiagnosticValuesSource
   var_to_constrain: str
   precipitation_key: str
   evaporation_key: str
