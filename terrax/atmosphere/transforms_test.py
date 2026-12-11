@@ -304,18 +304,18 @@ class AtmosphereTransformsTest(parameterized.TestCase):
           testcase_name='constrain_precipitation',
           var_to_constrain='precipitation',
           var_in=[1.0, -1.0, 0.25, 0.5, 8.0],
-          # precipitation = max(var_in, max(p_plus_e, 0)).
+          # Smallest increase of `var_in` for which precipitation >= 0 and
+          # evaporation = p_plus_e - precipitation <= 0.
           expected_precipitation=[1.0, 0.0, 0.25, 1.5, 8.0],
-          # evaporation = p_plus_e - precipitation.
           expected_evaporation=[-5.0, -0.5, -0.25, 0.0, -2.0],
       ),
       dict(
           testcase_name='constrain_evaporation',
           var_to_constrain='evaporation',
           var_in=[-1.0, -2.0, 0.75, -0.5, 1.0],
-          # evaporation = min(var_in, min(p_plus_e, 0)).
+          # Smallest decrease of `var_in` for which evaporation <= 0 and
+          # precipitation = p_plus_e - evaporation >= 0.
           expected_evaporation=[-4.0, -2.0, 0.0, -0.5, 0.0],
-          # precipitation = p_plus_e - evaporation.
           expected_precipitation=[0.0, 1.5, 0.0, 2.0, 6.0],
       ),
   )

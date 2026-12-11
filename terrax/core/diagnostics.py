@@ -35,6 +35,11 @@ class DiagnosticValuesSource(Protocol):
   Describes the read-only part of the `DiagnosticModule` API, so that consumers
   of diagnostic values do not need to depend on how the values are computed or
   stored. Every `DiagnosticModule` satisfies this protocol.
+
+  A source that is not an `nnx.Module` is a static attribute of the module that
+  holds it: its values are constants of a jit-compiled function rather than
+  state, so it must not be mutated between calls. It is also not found by
+  utilities that look up `DiagnosticModule` instances in a model.
   """
 
   def diagnostic_values(self) -> typing.Pytree:

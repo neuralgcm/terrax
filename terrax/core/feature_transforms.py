@@ -86,9 +86,15 @@ class LatitudeFeatures(transforms.PytreeTransformABC):
 
 @nnx.dataclass
 class DiagnosticValueFeatures(transforms.TransformABC):
-  """Returns diagnostic values to be used as features."""
+  """Returns diagnostic values to be used as features.
 
-  diagnostic_module: diagnostics.DiagnosticModule
+  Attributes:
+    diagnostic_module: Source of diagnostic values, read by calling its
+      `diagnostic_values` method. Typically a `DiagnosticModule`, but any object
+      that implements `diagnostics.DiagnosticValuesSource` can be used.
+  """
+
+  diagnostic_module: diagnostics.DiagnosticValuesSource
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     del inputs  # unused
@@ -128,6 +134,8 @@ class RandomnessFeatures(transforms.TransformABC):
 
   Attributes:
     random_process: Random process evaluated via `state_values(coord)`.
+      Typically a `RandomProcessModule`, but any object that implements
+      `random_processes.RandomValuesSource` can be used.
     coord: Fixed coordinate on which the random process is evaluated. Exactly
       one of `coord` and `like` must be set.
     feature_name: Key under which the random values are returned.
@@ -136,7 +144,7 @@ class RandomnessFeatures(transforms.TransformABC):
       evaluation coordinate.
   """
 
-  random_process: random_processes.RandomProcessModule
+  random_process: random_processes.RandomValuesSource
   coord: cx.Coordinate | None = None
   feature_name: str = 'randomness'
   like: str | None = None
