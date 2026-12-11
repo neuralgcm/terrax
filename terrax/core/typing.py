@@ -118,11 +118,43 @@ PyTreeState = TypeVar('PyTreeState')
 
 
 class DynamicInput(nnx.Variable):
-  """A class for variables that hold conditioning data for the simulation."""
+  """A class for variables that hold conditioning data for the simulation.
+
+  Their values are set by `update_dynamic_inputs` and are not changed while the
+  model is run, see `SimulationVariable`.
+  """
 
 
 class SimulationVariable(nnx.Variable):
-  """A base class for variables that capture dynamic simulation state."""
+  """A base class for variables that capture dynamic simulation state.
+
+  Running a model (`assimilate`, `advance`, `observe`, and the methods that
+  initialize random processes or reset diagnostics) changes the values of
+  simulation variables only. `DynamicInput` values change only in
+  `update_dynamic_inputs`. Variables of all other types (parameters, constants,
+  normalization statistics, etc.) keep their values while a model is run; they
+  are set by steps that are not a part of a rollout, such as optimizer updates,
+  restoring a checkpoint, `update_from_xarray` or calibration.
+
+  Code that runs models relies on this: rollouts carry simulation variables
+  (other than noise tapes that are replayed) between the steps of `nnx.scan`
+  and close over the rest, `InferenceModel` passes only `SimulationState`
+  between calls, and checkpoints store all variables other than simulation
+  variables and dynamic inputs. A value written to a variable of another type
+  while a model is run is hence silently discarded by rollouts. State that
+  evolves with the simulation must be held in a `Prognostic`, `Diagnostic`,
+  `Randomness` or `Coupling` variable, which are the types that make up
+  `Model.simulation_state`.
+
+  The known exception is `transforms.StreamNorm` with `update_stats=True`, which
+  updates its statistics on every call. That transform does not update them by
+  default; the mode is meant for calibration (see
+  `model_calibrators.CollectNormalizationStats`), which runs the model under
+  `nnx.jit` so that all updates are kept.
+
+  `testing.assert_only_simulation_state_changes` checks a module against this
+  rule.
+  """
 
 
 class Prognostic(SimulationVariable):

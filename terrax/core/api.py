@@ -67,7 +67,13 @@ DEFAULT_MODEL_STATE_AXES = nnx.StateAxes({
 
 @nnx.dataclass
 class Model(nnx.Module, abc.ABC):
-  """Base class for stateful, modular forecast systems."""
+  """Base class for stateful, modular forecast systems.
+
+  Running a model must change only its simulation state: rollouts and
+  `InferenceModel` discard changes made to other variables. See
+  `typing.SimulationVariable` for the rule, and
+  `testing.assert_only_simulation_state_changes` to test a model for it.
+  """
 
   mesh: parallelism.Mesh = nnx.static(
       default_factory=parallelism.default_mesh, kw_only=True
