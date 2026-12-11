@@ -457,6 +457,28 @@ def _advance_prng_key(prng_key: jax.Array, prng_step: int):
   return jax.random.fold_in(prng_key, salt)
 
 
+class RandomValuesSource(Protocol):
+  """Protocol for objects that provide values of a random state.
+
+  Describes the read-only part of the `RandomProcessModule` API, so that
+  consumers of random values do not need to depend on how the random state is
+  sampled, advanced or stored. Every `RandomProcessModule` satisfies this
+  protocol.
+
+  A source that is not an `nnx.Module` is a static attribute of the module that
+  holds it: its values are constants of a jit-compiled function rather than
+  state, so it must not be mutated between calls. It is also not found by
+  utilities that look up `RandomProcessModule` instances in a model.
+  """
+
+  def state_values(
+      self,
+      coord: cx.Coordinate | None = None,
+  ) -> cx.Field:
+    """Returns the values of the current random state evaluated on `coord`."""
+    ...
+
+
 class RandomProcessModule(nnx.Module, abc.ABC):
   """Base class for random processes."""
 

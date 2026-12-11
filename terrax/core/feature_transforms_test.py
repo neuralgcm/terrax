@@ -36,6 +36,27 @@ from terrax.core import typing
 from terrax.core import units
 
 
+class _FixedDiagnosticValues:
+  """Source of diagnostic values that is not a diagnostic module."""
+
+  def __init__(self, values: dict[str, cx.Field]):
+    self._values = values
+
+  def diagnostic_values(self) -> dict[str, cx.Field]:
+    return self._values
+
+
+class _CountingRandomValues:
+  """Source of random values that is not a random process module.
+
+  Values count up from zero in row-major order over the requested coordinate.
+  """
+
+  def state_values(self, coord: cx.Coordinate | None = None) -> cx.Field:
+    assert coord is not None
+    return cx.field(np.arange(np.prod(coord.shape)).reshape(coord.shape), coord)
+
+
 class FeatureTransformsTest(parameterized.TestCase):
   """Tests feature transforms."""
 
@@ -347,6 +368,52 @@ class FeatureTransformsTest(parameterized.TestCase):
       )
     with self.assertRaisesRegex(ValueError, 'Exactly one of'):
       feature_transforms.RandomnessFeatures(random_process=random_process)
+
+  def test_diagnostic_value_features_with_non_module_source(self):
+    x = cx.SizedAxis('x', 3)
+    values = {
+        'a': cx.field(np.array([1.0, -2.0, 0.5]), x),
+        'b': cx.field(np.array(4.0)),
+    }
+    features = feature_transforms.DiagnosticValueFeatures(
+        _FixedDiagnosticValues(values)
+    )
+    # Inputs are ignored and the values of the source are returned as is.
+    actual = features({'ignored': cx.field(np.zeros(3), x)})
+    self.assertSameElements(actual.keys(), ['a', 'b'])
+    cx.testing.assert_fields_equal(
+        actual['a'], cx.field(np.array([1.0, -2.0, 0.5]), x)
+    )
+    cx.testing.assert_fields_equal(actual['b'], cx.field(np.array(4.0)))
+
+  def test_randomness_features_with_non_module_source(self):
+    stations = cx.SizedAxis('station', 3)
+    sample_axis = cx.SizedAxis('noise', 2)
+    source = _CountingRandomValues()
+
+    with self.subTest('fixed_coord'):
+      features = feature_transforms.RandomnessFeatures(source, stations)
+      actual = features({})
+      self.assertSameElements(actual.keys(), ['randomness'])
+      cx.testing.assert_fields_equal(
+          actual['randomness'], cx.field(np.array([0, 1, 2]), stations)
+      )
+
+    with self.subTest('like_input_with_sample_axis'):
+      features = feature_transforms.RandomnessFeatures(
+          random_process=source,
+          like='longitude',
+          feature_name='point_randomness',
+          sample_axis=sample_axis,
+      )
+      inputs = {'longitude': cx.field(np.array([1.0, 2.0, 3.0]), stations)}
+      actual = features(inputs)
+      self.assertSameElements(actual.keys(), ['point_randomness'])
+      # The source is evaluated on `stations` composed with `sample_axis`.
+      cx.testing.assert_fields_equal(
+          actual['point_randomness'],
+          cx.field(np.array([[0, 1], [2, 3], [4, 5]]), stations, sample_axis),
+      )
 
   def test_climatology_features(self):
     grid = coordinates.LonLatGrid.TL31()
