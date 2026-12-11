@@ -146,8 +146,11 @@ def combine_agg_states(agg_states: PyTree, new_aggregations: PyTree) -> PyTree:
   Returns:
     A pytree with the same structure as `agg_states` in which each leaf is the
     sum of the corresponding leaves of `agg_states` and `new_aggregations`. As
-    in `AggregationState.__add__`, an empty state acts as zero and non-empty
-    states must have matching coordinates.
+    in `AggregationState.__add__`, an empty state acts as zero.
+
+  Raises:
+    ValueError: If the pytree structures differ, or if two non-empty states
+      that are added have different coordinates.
   """
   agg_states = jax.tree.map(
       operator.add,
@@ -554,9 +557,10 @@ def merge_online_metrics(
   Returns:
     An `OnlineEvalMetrics` whose `train`, `eval` and `eval_ema` dictionaries
     are the unions of the corresponding dictionaries in `metrics_list`. Its
-    `seconds_per_evaluation` is the sum of the values that are not None, and
-    its `seconds_per_train_step` is the last value that is not None, or None if
-    there is none. An empty `metrics_list` gives a default `OnlineEvalMetrics`.
+    `seconds_per_evaluation` is the sum of the values that are not None (0.0
+    if there are none), and its `seconds_per_train_step` is the last value that
+    is not None, or None if there is none. An empty `metrics_list` gives a
+    default `OnlineEvalMetrics`.
 
   Raises:
     ValueError: If a key appears in the same dictionary (`train`, `eval` or

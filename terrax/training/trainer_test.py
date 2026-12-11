@@ -1451,16 +1451,26 @@ class MergeOnlineMetricsTest(parameterized.TestCase):
             eval={'b/eval': 5.0},
             eval_ema={'b/ema': 6.0},
             seconds_per_evaluation=3.0,
+            seconds_per_train_step=0.25,
         ),
+        trainer.OnlineEvalMetrics(train={'c/train': 7.0}),
     ])
     expected = trainer.OnlineEvalMetrics(
-        train={'a/train': 1.0, 'b/train': 4.0},
+        train={'a/train': 1.0, 'b/train': 4.0, 'c/train': 7.0},
         eval={'a/eval': 2.0, 'b/eval': 5.0},
         eval_ema={'a/ema': 3.0, 'b/ema': 6.0},
-        seconds_per_evaluation=5.0,
-        seconds_per_train_step=0.5,
+        seconds_per_evaluation=5.0,  # 2.0 + 3.0; entries with None are skipped.
+        seconds_per_train_step=0.25,  # the last value that is not None.
     )
     self.assertEqual(merged, expected)
+
+  def test_missing_timings(self):
+    merged = trainer.merge_online_metrics([
+        trainer.OnlineEvalMetrics(train={'a': 1.0}),
+        trainer.OnlineEvalMetrics(train={'b': 2.0}),
+    ])
+    self.assertEqual(merged.seconds_per_evaluation, 0.0)
+    self.assertIsNone(merged.seconds_per_train_step)
 
   def test_single_entry_is_unchanged(self):
     metrics = trainer.OnlineEvalMetrics(
