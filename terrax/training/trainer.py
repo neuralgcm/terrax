@@ -128,8 +128,27 @@ def _run_evaluator(evaluator, prediction, target):
   return evaluator.evaluate(prediction, target)
 
 
-def _combine_agg_states(agg_states, new_aggregations):
-  """Helper to combine aggregation states."""
+def combine_agg_states(agg_states: PyTree, new_aggregations: PyTree) -> PyTree:
+  """Adds two matching pytrees of aggregation states leaf by leaf.
+
+  This is the accumulation step of a training or evaluation loop that uses
+  `terrax.metrics.evaluators`: the statistics an evaluator returns for a new
+  batch or rollout step are added to the running totals, and the metric values
+  are computed from the totals once all of the data has been seen.
+
+  Args:
+    agg_states: The aggregation states accumulated so far. Either a single
+      `AggregationState` or a pytree (e.g. a dict keyed by evaluator or loss
+      term name) whose leaves are `AggregationState`s.
+    new_aggregations: The aggregation states to add, with the same pytree
+      structure as `agg_states`.
+
+  Returns:
+    A pytree with the same structure as `agg_states` in which each leaf is the
+    sum of the corresponding leaves of `agg_states` and `new_aggregations`. As
+    in `AggregationState.__add__`, an empty state acts as zero and non-empty
+    states must have matching coordinates.
+  """
   agg_states = jax.tree.map(
       operator.add,
       agg_states,
@@ -519,10 +538,30 @@ class JsonMetricsSaver(OnlineMetricsSaver):
     output_path.write_text(json.dumps(online_metrics_dict, indent=4))
 
 
-def _merge_online_metrics(
+def merge_online_metrics(
     metrics_list: Sequence[OnlineEvalMetrics],
 ) -> OnlineEvalMetrics:
-  """Merges a sequence of online metrics into a single OnlineEvalMetrics."""
+  """Merges a sequence of online metrics into a single OnlineEvalMetrics.
+
+  Use this to report the metrics of several evaluations that were run at the
+  same training step (e.g. one per `EvalSchema`) as a single record, which is
+  what `OnlineMetricsSaver.save` expects.
+
+  Args:
+    metrics_list: The metrics to merge. The keys of the `train`, `eval` and
+      `eval_ema` dictionaries must each be unique across all entries.
+
+  Returns:
+    An `OnlineEvalMetrics` whose `train`, `eval` and `eval_ema` dictionaries
+    are the unions of the corresponding dictionaries in `metrics_list`. Its
+    `seconds_per_evaluation` is the sum of the values that are not None, and
+    its `seconds_per_train_step` is the last value that is not None, or None if
+    there is none. An empty `metrics_list` gives a default `OnlineEvalMetrics`.
+
+  Raises:
+    ValueError: If a key appears in the same dictionary (`train`, `eval` or
+      `eval_ema`) of more than one entry.
+  """
   if not metrics_list:
     return OnlineEvalMetrics()
 
@@ -894,7 +933,7 @@ class RolloutTrainer:
         _run_evaluator, self.compute_loss_on_host
     )
     self.combine_agg_states = _maybe_on_host(
-        _combine_agg_states, self.compute_loss_on_host
+        combine_agg_states, self.compute_loss_on_host
     )
 
     # Validating compatibility of the data loader with the model.
@@ -2138,7 +2177,7 @@ class RolloutTrainer:
 
       if current_step_metrics:
         self.save_online_metrics(
-            step, _merge_online_metrics(current_step_metrics)
+            step, merge_online_metrics(current_step_metrics)
         )
 
       # train
@@ -2170,7 +2209,7 @@ class RolloutTrainer:
 
     if final_metrics:
       self.save_online_metrics(
-          self._total_train_steps, _merge_online_metrics(final_metrics)
+          self._total_train_steps, merge_online_metrics(final_metrics)
       )
     self.save_checkpoint(
         self._total_train_steps, auto_restart, experiment_state
