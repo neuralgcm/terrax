@@ -1916,7 +1916,7 @@ class SigmaLevels(cx.Coordinate):
 
   def pressure_centers(
       self,
-      surface_pressure: cx.Field,
+      surface_pressure: cx.Field | float,
       sim_units: units.SimUnits | None = None,
   ) -> cx.Field:
     """Returns pressure at layer centers given `surface_pressure`.
@@ -2349,7 +2349,7 @@ class HybridLevels(cx.Coordinate):
 
   def pressure_centers(
       self,
-      surface_pressure: cx.Field,
+      surface_pressure: cx.Field | float,
       sim_units: units.SimUnits | None = None,
   ) -> cx.Field:
     """Returns pressure at layer centers given `surface_pressure`."""

@@ -1514,23 +1514,23 @@ def unroll_from_advance(
       - unroll: A trajectory of observations matching the requested queries and
         timedeltas.
   """
-  is_nested = list({isinstance(timedelta, tuple), isinstance(queries, tuple)})
-  if len(is_nested) != 1:
+  if isinstance(timedelta, tuple) and isinstance(queries, tuple):
+    timedeltas = timedelta
+    nested_queries = queries
+  elif not isinstance(timedelta, tuple) and not isinstance(queries, tuple):
+    timedeltas = (timedelta,)
+    nested_queries = (queries,)
+  else:
     raise ValueError(
         'timedelta and query must be both tuples or both not tuples'
     )
-  [is_nested] = is_nested  # pylint: disable=unbalanced-tuple-unpacking
 
-  if not is_nested:
-    timedelta = (timedelta,)  # pyrefly: ignore[bad-assignment]
-    queries = (queries,)  # pyrefly: ignore[bad-assignment]
-
-  final_timedelta = timedelta[-1] * steps  # pyrefly: ignore[bad-index]
+  final_timedelta = timedeltas[-1] * steps
   return _unroll_for_queries(
       model,
       initial_state,
-      queries,  # pyrefly: ignore[bad-argument-type]
-      timedelta,  # pyrefly: ignore[bad-argument-type]
+      nested_queries,
+      timedeltas,
       final_timedelta,
       process_observations_fn,
       dynamic_inputs,

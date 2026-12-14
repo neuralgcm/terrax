@@ -674,7 +674,7 @@ class DataLoader:
 
   def _prep_data_stencils_and_shard_count(
       self,
-      *input_specs: dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]],
+      *input_specs: dict[str, dict[str, cx.Coordinate]],
       batch_size_per_device: int | None,
   ) -> tuple[dict[str, xarray.Dataset], dict[str, xreader.TimeStencil], int]:
     """Prepares data, stencils and shard count for train/eval data loading."""
@@ -693,7 +693,7 @@ class DataLoader:
 
     stencils = {}
     for spec in input_specs:
-      spec_stencils = infer_stencils(spec)  # pyrefly: ignore[bad-argument-type]
+      spec_stencils = infer_stencils(spec)
       for k, stencil in spec_stencils.items():
         if k in stencils and stencils[k] != stencil:
           raise ValueError(

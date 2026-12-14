@@ -85,7 +85,7 @@ def get_reference_temperature(
     get_ticks_fn = lambda c: c.fields['sigma'] * p_surf_ref
   elif isinstance(model_levels, coordinates.HybridLevels):
     get_ticks_fn = functools.partial(
-        coordinates.HybridLevels.pressure_centers, surface_pressure=p_surf_ref  # pyrefly: ignore[bad-argument-type]
+        coordinates.HybridLevels.pressure_centers, surface_pressure=p_surf_ref
     )
   elif isinstance(model_levels, coordinates.PressureLevels):
     get_ticks_fn = lambda c: c.fields['pressure'] * 100  # Convert to Pa.
