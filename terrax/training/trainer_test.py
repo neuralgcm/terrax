@@ -1391,5 +1391,111 @@ def _skip_without_wandb(test_case):
     test_case.skipTest(message)
 
 
+def _agg_state(statistic: float, weight: float) -> aggregation.AggregationState:
+  """Returns an aggregation state holding one scalar statistic and weight."""
+  return aggregation.AggregationState(
+      sum_weighted_statistics={'stat': {'x': cx.field(statistic)}},
+      sum_weights={'stat': {'x': cx.field(weight)}},
+  )
+
+
+class CombineAggStatesTest(absltest.TestCase):
+
+  def assert_agg_state_equal(self, actual, statistic: float, weight: float):
+    self.assertIsInstance(actual, aggregation.AggregationState)
+    np.testing.assert_array_equal(
+        actual.sum_weighted_statistics['stat']['x'].data, statistic
+    )
+    np.testing.assert_array_equal(actual.sum_weights['stat']['x'].data, weight)
+
+  def test_adds_single_states(self):
+    # All values are small integers, so the float sums are exact.
+    combined = trainer.combine_agg_states(_agg_state(1, 2), _agg_state(3, 4))
+    self.assert_agg_state_equal(combined, statistic=4, weight=6)
+
+  def test_adds_matching_leaves_of_nested_structure(self):
+    agg_states = {'a': _agg_state(1, 2), 'b': {'c': _agg_state(10, 20)}}
+    new_aggregations = {'a': _agg_state(3, 4), 'b': {'c': _agg_state(30, 40)}}
+    combined = trainer.combine_agg_states(agg_states, new_aggregations)
+    self.assertEqual(set(combined), {'a', 'b'})
+    self.assertEqual(set(combined['b']), {'c'})
+    self.assert_agg_state_equal(combined['a'], statistic=4, weight=6)
+    self.assert_agg_state_equal(combined['b']['c'], statistic=40, weight=60)
+
+  def test_empty_state_acts_as_zero(self):
+    agg_states = {'a': aggregation.AggregationState.empty()}
+    combined = trainer.combine_agg_states(agg_states, {'a': _agg_state(3, 4)})
+    self.assert_agg_state_equal(combined['a'], statistic=3, weight=4)
+
+  def test_accumulated_mean_is_weighted_mean(self):
+    # Statistics 2 and 6 with weights 1 and 3 are stored as weighted sums
+    # 2 * 1 and 6 * 3; their weighted mean is (2 + 18) / (1 + 3) = 5.
+    combined = trainer.combine_agg_states(_agg_state(2, 1), _agg_state(18, 3))
+    mean = combined.mean_statistics()['stat']['x']
+    np.testing.assert_array_equal(mean.data, 5)
+
+
+class MergeOnlineMetricsTest(parameterized.TestCase):
+
+  def test_merges_metrics_and_timings(self):
+    merged = trainer.merge_online_metrics([
+        trainer.OnlineEvalMetrics(
+            train={'a/train': 1.0},
+            eval={'a/eval': 2.0},
+            eval_ema={'a/ema': 3.0},
+            seconds_per_evaluation=2.0,
+            seconds_per_train_step=0.5,
+        ),
+        trainer.OnlineEvalMetrics(
+            train={'b/train': 4.0},
+            eval={'b/eval': 5.0},
+            eval_ema={'b/ema': 6.0},
+            seconds_per_evaluation=3.0,
+            seconds_per_train_step=0.25,
+        ),
+        trainer.OnlineEvalMetrics(train={'c/train': 7.0}),
+    ])
+    expected = trainer.OnlineEvalMetrics(
+        train={'a/train': 1.0, 'b/train': 4.0, 'c/train': 7.0},
+        eval={'a/eval': 2.0, 'b/eval': 5.0},
+        eval_ema={'a/ema': 3.0, 'b/ema': 6.0},
+        seconds_per_evaluation=5.0,  # 2.0 + 3.0; entries with None are skipped.
+        seconds_per_train_step=0.25,  # the last value that is not None.
+    )
+    self.assertEqual(merged, expected)
+
+  def test_missing_timings(self):
+    merged = trainer.merge_online_metrics([
+        trainer.OnlineEvalMetrics(train={'a': 1.0}),
+        trainer.OnlineEvalMetrics(train={'b': 2.0}),
+    ])
+    self.assertEqual(merged.seconds_per_evaluation, 0.0)
+    self.assertIsNone(merged.seconds_per_train_step)
+
+  def test_single_entry_is_unchanged(self):
+    metrics = trainer.OnlineEvalMetrics(
+        train={'a': 1.0},
+        eval={'a': 2.0},
+        eval_ema={'a': 3.0},
+        seconds_per_evaluation=2.0,
+        seconds_per_train_step=0.5,
+    )
+    self.assertEqual(trainer.merge_online_metrics([metrics]), metrics)
+
+  def test_empty_sequence_gives_default_metrics(self):
+    self.assertEqual(
+        trainer.merge_online_metrics([]), trainer.OnlineEvalMetrics()
+    )
+
+  @parameterized.parameters('train', 'eval', 'eval_ema')
+  def test_raises_on_key_collision(self, field: str):
+    metrics_list = [
+        trainer.OnlineEvalMetrics(**{field: {'shared': 1.0}}),
+        trainer.OnlineEvalMetrics(**{field: {'shared': 2.0}}),
+    ]
+    with self.assertRaisesRegex(ValueError, f'collision detected in {field}:'):
+      trainer.merge_online_metrics(metrics_list)
+
+
 if __name__ == '__main__':
   absltest.main()
