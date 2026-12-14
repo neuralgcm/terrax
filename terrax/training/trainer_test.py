@@ -1007,6 +1007,24 @@ class TrainerTest(parameterized.TestCase):
         evaluate_on_restore=evaluate_on_restore,
     )
 
+  def test_checkpoint_ema_params_are_the_average(self):
+    _, all_data = self.create_model_and_data(multiscale=False)
+    data_loader = self._create_data_loader(all_data)
+    model = _make_coupled_model()
+    rollout_trainer = self._create_coupled_model_trainer(
+        model, data_loader, self.test_dir
+    )
+    rollout_trainer.run_training()
+
+    restore_args = rollout_trainer.get_checkpoint_state(restore=True)
+    ckpt = rollout_trainer.checkpoint_manager.restore(2, args=restore_args)
+    # The saved average is that of the EMA state, not updated again with the
+    # latest parameters, which would weight them twice.
+    average = ckpt.ema_state['pytree_ema'].get_value()
+    saved = float(ckpt.ema_params['forcing'].get_value())
+    self.assertNotEqual(saved, float(ckpt.params['forcing'].get_value()))
+    self.assertEqual(saved, float(average['forcing'].get_value()))
+
   def test_trainer_with_trainable_parameters_filter(self):
     _, all_data = self.create_model_and_data(multiscale=False)
     data_loader = self._create_data_loader(all_data)
