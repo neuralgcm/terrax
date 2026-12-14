@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import contextlib
 import dataclasses
 import functools
@@ -100,15 +100,15 @@ class ConstantScaler(ScaleFactor):
 class PerVariableScaler(ScaleFactor):
   """ScaleFactor that returns scales from `scalers_by_name[field_name]`."""
 
-  scalers_by_name: dict[str, ScaleFactor]
+  scalers_by_name: Mapping[str, ScaleFactor]
   default_scaler: ScaleFactor | None = None
 
-  def scales(  # pyrefly: ignore[bad-override]
+  def scales(
       self,
       field: cx.Field,
       field_name: str | None = None,
       context: dict[str, cx.Field] | None = None,
-  ) -> cx.Field | float:
+  ) -> cx.Field:
     """Return scales for `field` computed by a scaler for `field_name`."""
     if field_name is None:
       raise ValueError('PerVariableScaler requires a `field_name`.')
@@ -136,7 +136,7 @@ class PerVariableScaler(ScaleFactor):
         name: ConstantScaler(constant=w if cx.is_field(w) else cx.field(w))
         for name, w in variable_weights.items()
     }
-    return cls(scalers_by_name=scalers, default_scaler=default_scaler)  # pyrefly: ignore[bad-argument-type]
+    return cls(scalers_by_name=scalers, default_scaler=default_scaler)
 
 
 @dataclasses.dataclass

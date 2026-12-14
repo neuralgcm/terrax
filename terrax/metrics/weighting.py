@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import functools
 
@@ -190,7 +190,7 @@ class ComplementWeighting(Weighting):
 class PerVariableWeighting(Weighting):
   """Weighting that returns weights from `weightings_by_name[field_name]`."""
 
-  weightings_by_name: dict[str, Weighting]
+  weightings_by_name: Mapping[str, Weighting]
   default_weighting: Weighting | None = None
 
   def weights(
@@ -225,7 +225,7 @@ class PerVariableWeighting(Weighting):
         for name, w in variable_weights.items()
     }
     return cls(
-        weightings_by_name=weightings, default_weighting=default_weighting  # pyrefly: ignore[bad-argument-type]
+        weightings_by_name=weightings, default_weighting=default_weighting
     )
 
 
