@@ -18,7 +18,7 @@ import hashlib
 import logging
 import math
 import time
-from typing import Any, TypeVar, Union
+from typing import Any, Union
 
 import einops
 import jax
@@ -349,19 +349,15 @@ def ensure_replicated(
   return jax.tree.map(_replicate_leaf, pytree)
 
 
-T = TypeVar('T')
-
-
-def jit_once(f: T, **jit_kwargs) -> T:
+def jit_once[**P, R](f: Callable[P, R], **jit_kwargs) -> Callable[P, R]:
   """Like jax.jit, but logs StableHLO hash and compiles at most once."""
   compiled = None
 
-  def g(*args, **kwargs):
+  def g(*args: P.args, **kwargs: P.kwargs) -> R:
     nonlocal compiled
     if compiled is None:
       start_time = time.perf_counter()
       logging.info(f'Lowering {f}')
-      # pyrefly: ignore[bad-argument-type]
       lowered = jax.jit(f, **jit_kwargs).lower(*args, **kwargs)
       lower_time = time.perf_counter()
       stablehlo_text = lowered.as_text(dialect='stablehlo', debug_info=False)
@@ -384,4 +380,4 @@ def jit_once(f: T, **jit_kwargs) -> T:
       )
     return compiled(*args, **kwargs)
 
-  return g  # pyrefly: ignore[bad-return]
+  return g

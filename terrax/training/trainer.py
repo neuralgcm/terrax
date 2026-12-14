@@ -158,21 +158,23 @@ def _merge_agg_states(
   return pytree_utils.unflatten_dict(combined_flat, empty_keys)
 
 
-def _on_host[T: Callable[..., Any]](fn: T) -> T:
+def _on_host[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
   """Wraps `fn` to run on host."""
 
   @functools.wraps(fn)
-  def _fn(*args, **kwargs):
+  def _fn(*args: P.args, **kwargs: P.kwargs) -> R:
     return compute_on.compute_on(
         lambda *a: fn(*a, **kwargs),
         compute_type='device_host',
         out_memory_spaces=jax.memory.Space.Device,
     )(*args)
 
-  return _fn  # pyrefly: ignore[bad-return]
+  return _fn
 
 
-def _maybe_on_host[T: Callable[..., Any]](fn: T, compute_on_host: bool) -> T:
+def _maybe_on_host[**P, R](
+    fn: Callable[P, R], compute_on_host: bool
+) -> Callable[P, R]:
   if compute_on_host:
     return _on_host(fn)
   return fn
