@@ -196,7 +196,7 @@ def _unroll(
       remat_steps,
   )
   observations = functools.reduce(pytree_utils.merge_nested_dicts, outputs, {})
-  return scan_utils.ravel_data_from_nested_scans(  # pyrefly: ignore[bad-return]
+  return scan_utils.ravel_data_from_nested_scans(
       observations, plan.outputs_spec
   )
 

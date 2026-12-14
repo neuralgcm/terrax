@@ -15,7 +15,7 @@
 """Utilities for nested scan transformations used to rollout models."""
 
 import functools
-from typing import Sequence, TypeAlias
+from typing import Any, Sequence
 
 import coordax as cx
 import jax
@@ -25,23 +25,8 @@ from terrax.core import data_specs
 from terrax.core import pytree_utils
 from terrax.core import typing
 
-_ScanSpecEntry: TypeAlias = (
-    cx.Coordinate | data_specs.FieldInQuerySpec[cx.Coordinate]
-)
-# Specs used to set up nested scans: coordinates or `FieldInQuerySpec` with
-# concrete coordinates, optionally wrapped in `typing.Auxiliary`.
-CoordOrFinalizedQuery: TypeAlias = (
-    _ScanSpecEntry | typing.Auxiliary[_ScanSpecEntry]
-)
-ConcreteSpecs: TypeAlias = (
-    dict[str, dict[str, CoordOrFinalizedQuery]]
-    | dict[str, CoordOrFinalizedQuery]
-)
-# A pytree of `cx.Field` that provides data for a nested scan.
-InputsLike: TypeAlias = dict[str, dict[str, cx.Field]] | dict[str, cx.Field]
 
-
-def _get_coord(spec: CoordOrFinalizedQuery) -> cx.Coordinate:
+def _get_coord(spec: data_specs.ConcreteQuerySpecLeaf) -> cx.Coordinate:
   """Unwraps Auxiliary and FieldInQuerySpec if present."""
   spec, _ = typing.unwrap_auxiliary(spec)
   if isinstance(spec, data_specs.FieldInQuerySpec):
@@ -50,7 +35,7 @@ def _get_coord(spec: CoordOrFinalizedQuery) -> cx.Coordinate:
 
 
 def _extract_timedelta(
-    spec: CoordOrFinalizedQuery,
+    spec: data_specs.ConcreteQuerySpecLeaf,
 ) -> coordinates.TimeDelta:
   """Extracts TimeDelta axis from a spec or raises if none found."""
   coordinate = _get_coord(spec)
@@ -64,18 +49,18 @@ def _is_spec_leaf(x) -> bool:
   )
 
 
-def _drop_none_from_nested_dict(nested: ConcreteSpecs) -> ConcreteSpecs:
+def _drop_none_from_nested_dict(nested: data_specs.ConcreteSpecMapping) -> Any:
   """Filters out None values from a pytree."""
   flat, _ = pytree_utils.flatten_dict(nested)
   flat = {k: v for k, v in flat.items() if v is not None}
   return pytree_utils.unflatten_dict(flat)
 
 
-def group_by_timedeltas(
-    inputs_spec: ConcreteSpecs,
+def group_by_timedeltas[S: data_specs.ConcreteSpecMapping](
+    inputs_spec: S,
     dt: np.timedelta64 | None = None,
     ref_t0: np.timedelta64 | None = None,
-) -> Sequence[tuple[np.timedelta64, ConcreteSpecs]]:
+) -> Sequence[tuple[np.timedelta64, S]]:
   """Returns input specs grouped by their dt steps in the increasing order."""
   map_coords = functools.partial(jax.tree.map, is_leaf=_is_spec_leaf)
   td_axes = map_coords(_extract_timedelta, inputs_spec)
@@ -110,7 +95,9 @@ def group_by_timedeltas(
   return sorted(tuple(groups), key=lambda x: x[0])
 
 
-def shared_final_leadtime(inputs_spec: ConcreteSpecs) -> np.timedelta64:
+def shared_final_leadtime(
+    inputs_spec: data_specs.ConcreteSpecMapping,
+) -> np.timedelta64:
   """Returns the shared end time for all timedeltas in `inputs_spec`."""
   leaves = jax.tree.leaves(inputs_spec, is_leaf=_is_spec_leaf)
   final_deltas = [_extract_timedelta(c).deltas[-1] for c in leaves]
@@ -125,7 +112,7 @@ def shared_final_leadtime(inputs_spec: ConcreteSpecs) -> np.timedelta64:
 
 
 def _compute_steps_and_validate(
-    by_td: Sequence[tuple[np.timedelta64, ConcreteSpecs]],
+    by_td: Sequence[tuple[np.timedelta64, data_specs.ConcreteSpecMapping]],
     outer_delta: np.timedelta64,
     ref_t0: np.timedelta64 | None = None,
 ) -> tuple[int, ...]:
@@ -154,11 +141,11 @@ def scan_steps_from_timedeltas(
   return _compute_steps_and_validate(with_dummy_spec, outer_delta, ref_t0)
 
 
-def nested_scan_specs(
-    inputs_spec: ConcreteSpecs,
+def nested_scan_specs[S: data_specs.ConcreteSpecMapping](
+    inputs_spec: S,
     dt: np.timedelta64 | None = None,
     ref_t0: np.timedelta64 | None = None,
-) -> tuple[ConcreteSpecs, ...]:
+) -> tuple[S, ...]:
   """Returns sequence of input spec for `inputs_spec` with nestable timedeltas.
 
   Partitions single inputs_spec with potentially varying TimeDelta axes into a
@@ -188,7 +175,7 @@ def nested_scan_specs(
 
 
 def nested_scan_steps(
-    inputs_spec: ConcreteSpecs,
+    inputs_spec: data_specs.ConcreteSpecMapping,
     dt: np.timedelta64 | None = None,
     ref_t0: np.timedelta64 | None = None,
 ) -> tuple[int, ...]:
@@ -212,13 +199,13 @@ def nested_scan_steps(
   return _compute_steps_and_validate(dts_and_specs, outer_delta, ref_t0)
 
 
-def nest_data_for_scans(
-    inputs: InputsLike,
+def nest_data_for_scans[T: typing.Fields | typing.NestedFields](
+    inputs: T,
     dt: np.timedelta64 | None = None,
     ref_t0: np.timedelta64 | None = None,
     scan_steps: tuple[int, ...] | None = None,
-    scan_specs: tuple[ConcreteSpecs, ...] | None = None,
-) -> tuple[InputsLike, ...]:
+    scan_specs: tuple[data_specs.ConcreteSpecMapping, ...] | None = None,
+) -> tuple[T, ...]:
   """Returns `inputs` partitioned into subsets corresponding to scan nesting.
 
   Args:
@@ -231,7 +218,8 @@ def nest_data_for_scans(
       `scan_steps` must also be provided.
 
   Returns:
-    A tuple of `InputsLike` objects, one for each level of the nested scan.
+    A tuple of field dicts with the same nesting as `inputs`, one per scan
+    level.
   """
   in_spec = jax.tree.map(lambda x: x.coordinate, inputs, is_leaf=cx.is_field)
   if scan_steps is None and scan_specs is None:
@@ -267,10 +255,10 @@ def nest_data_for_scans(
   return tuple(nested_data)
 
 
-def ravel_data_from_nested_scans(
-    outputs: InputsLike,
-    outputs_spec: ConcreteSpecs,
-) -> InputsLike:
+def ravel_data_from_nested_scans[T: typing.Fields | typing.NestedFields](
+    outputs: T,
+    outputs_spec: data_specs.ConcreteSpecMapping,
+) -> T:
   """Returns `inputs` raveled and labeled with timedeltas in `outputs_spec`."""
 
   def _retag(field: cx.Field, coord):

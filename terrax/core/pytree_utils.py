@@ -120,7 +120,7 @@ def tree_cache(func):
 
 
 def flatten_dict(
-    input_dict: dict[str, Any],
+    input_dict: Mapping[str, Any],
     prefix: str = '',
     sep: str = '&',
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
@@ -131,11 +131,11 @@ def flatten_dict(
     if sep in k:
       raise ValueError(f'Key {k} contains {sep=}. Use different name or sep.')
     new_key = prefix + sep + k if prefix else k
-    if isinstance(v, dict) and v:
+    if isinstance(v, abc.Mapping) and v:
       sub_dict, sub_empty_keys = flatten_dict(v, new_key, sep=sep)
       items.extend(sub_dict.items())
       empty_keys.extend(sub_empty_keys)
-    elif isinstance(v, dict) and not v:
+    elif isinstance(v, abc.Mapping) and not v:
       empty_keys.append(new_key)
     else:
       items.append((new_key, v))
@@ -213,8 +213,8 @@ def merge_nested_dicts(
 
 
 def replace_with_matching_or_default(
-    x: dict[str, Any],
-    replace: dict[str, Any],
+    x: Mapping[str, Any],
+    replace: Mapping[str, Any],
     default: Any = None,
     check_used_all_replace_keys: bool = True,
 ) -> dict[str, Any]:

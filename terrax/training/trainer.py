@@ -408,7 +408,7 @@ def create_nested_evaluators(
       context_fields, dt=dt, ref_t0=np.timedelta64(0, 's')
   )
   nested_context_fields = tuple(
-      {k.removesuffix(f'_{i}'): _swap_replica(v) for k, v in d.items()}  # pyrefly: ignore[bad-argument-type]
+      {k.removesuffix(f'_{i}'): _swap_replica(v) for k, v in d.items()}
       for i, d in enumerate(nested_context_fields)
   )
   return tuple(
@@ -685,7 +685,7 @@ def _with_dataset_timedelta(
 def _construct_full_queries_spec(
     inputs_spec: DataSpec,
     queries_spec: data_specs.QueriesSpec,
-) -> data_specs.QueriesSpec:
+) -> data_specs.ConcreteQueriesSpec:
   """Returns `queries_spec` with coordinates replaced by those of the inputs.
 
   Input coordinates include the `timedelta` axis, which determines at which
@@ -1017,15 +1017,15 @@ class RolloutTrainer:
         self.spmd_mesh.shape[k] for k in 'zxy' if k in self.spmd_mesh.shape
     )
 
-  def _get_nested_steps_and_specs(
-      self, flat_spec: DataSpec
-  ) -> tuple[tuple[int, ...], tuple[DataSpec, ...]]:
+  def _get_nested_steps_and_specs[S: data_specs.ConcreteSpecMapping](
+      self, flat_spec: S
+  ) -> tuple[tuple[int, ...], tuple[S, ...]]:
     """Returns nested steps and specs from `flat_spec` with timedelta coords."""
     dt = self.model.timestep
     t0 = np.timedelta64(0, 's')
-    nested_specs = scan_utils.nested_scan_specs(flat_spec, dt=dt, ref_t0=t0)  # pyrefly: ignore[bad-argument-type]
-    steps = scan_utils.nested_scan_steps(flat_spec, dt=dt, ref_t0=t0)  # pyrefly: ignore[bad-argument-type]
-    return steps, nested_specs  # pyrefly: ignore[bad-return]
+    nested_specs = scan_utils.nested_scan_specs(flat_spec, dt=dt, ref_t0=t0)
+    steps = scan_utils.nested_scan_steps(flat_spec, dt=dt, ref_t0=t0)
+    return steps, nested_specs
 
   def _setup_callbacks(
       self, stage: EvalSchema | TrainStage
@@ -1629,7 +1629,7 @@ class RolloutTrainer:
         rollout_spec, train_stage.queries_spec
     )
     nested_steps, nested_timed_queries_specs = self._get_nested_steps_and_specs(
-        full_queries_spec  # pyrefly: ignore[bad-argument-type]
+        full_queries_spec
     )
     nested_queries_specs = tuple(
         data_specs.map_queries_spec(_remove_timedelta, spec)
@@ -1815,7 +1815,7 @@ class RolloutTrainer:
         rollout_spec, eval_schema.queries_spec
     )
     nested_steps, nested_timed_queries_specs = self._get_nested_steps_and_specs(
-        full_queries_spec  # pyrefly: ignore[bad-argument-type]
+        full_queries_spec
     )
     nested_queries_specs = tuple(
         data_specs.map_queries_spec(_remove_timedelta, spec)

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import types
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -117,6 +119,18 @@ class PytreeUtilsTest(parameterized.TestCase):
           replace_dict={'a': 2, 'c': 5},
           default=1.0,
           expected={'a': 2, 'b': {}, 'c': 5, 'd': {'x': {}}},
+      ),
+      dict(
+          testcase_name='nested_non_dict_mapping',
+          inputs={
+              'a': types.MappingProxyType(
+                  {'b': 1, 'empty': types.MappingProxyType({})}
+              ),
+              'c': 2,
+          },
+          replace_dict={'a': {'b': 3}},
+          default=1.0,
+          expected={'a': {'b': 3, 'empty': {}}, 'c': 1.0},
       ),
       dict(
           testcase_name='raises_on_unused_replace_values',

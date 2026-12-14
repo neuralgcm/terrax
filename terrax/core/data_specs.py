@@ -274,10 +274,11 @@ class CoordSpec:
 
 
 T = TypeVar('T')
+T_co = TypeVar('T_co', covariant=True)
 
 
 @dataclasses.dataclass
-class OptionalSpec(Generic[T]):
+class OptionalSpec(Generic[T_co]):
   """Wrapper that indicates that a spec is optional.
 
   In inputs specs, entries wrapped in `OptionalSpec` may be absent from the data
@@ -289,18 +290,18 @@ class OptionalSpec(Generic[T]):
   `ParsedQuerySpec.resolve_optional`.
   """
 
-  spec: T
+  spec: T_co
 
 
 @dataclasses.dataclass
-class FieldInQuerySpec(Generic[T]):
+class FieldInQuerySpec(Generic[T_co]):
   """Wrapper indicating that a query entry is a `cx.Field` taken from data.
 
   `construct_query` replaces such entries with the same-named field from the
   data. `spec` describes the coordinate of that field.
   """
 
-  spec: T
+  spec: T_co
 
 
 def finalize_spec(
@@ -381,26 +382,67 @@ def finalize_spec(
 
 # Type alias for extended Spec objects that are used as InputsSpec.
 CoordLikeSpec: TypeAlias = CoordSpec | OptionalSpec[cx.Coordinate | CoordSpec]
-# Type aliases for query specs, see `parse_query_spec` for valid nesting.
-QuerySpecEntry: TypeAlias = (
+
+# Query specs progress through three stages before `construct_query` fills in
+# `FieldInQuerySpec` entries with actual `cx.Field` data to produce runtime
+# `typing.Queries` (passed to `Model.observe`). See `parse_query_spec` for valid
+# wrapper nesting (`Auxiliary` -> `OptionalSpec` -> `FieldInQuerySpec`).
+
+# Stage 1 (general): unfinalized query spec allowing `CoordSpec` matching rules,
+# `OptionalSpec`, `FieldInQuerySpec`, concrete `cx.Field`, and `cx.Coordinate`.
+#
+# Use case: configurations (training, eval, inference) expressing desired
+# outputs and data-backed inputs; may contain `CoordSpec` to match details
+# against the data.
+_QuerySpecEntry: TypeAlias = (
     cx.Coordinate
     | CoordSpec
     | cx.Field
     | FieldInQuerySpec[cx.Coordinate | CoordSpec]
     | OptionalSpec[FieldInQuerySpec[cx.Coordinate | CoordSpec]]
 )
-QuerySpec: TypeAlias = QuerySpecEntry | typing.Auxiliary[QuerySpecEntry]
-QueriesSpec: TypeAlias = dict[str, dict[str, QuerySpec]]
-FinalizedQuerySpecEntry: TypeAlias = (
+QuerySpecLeaf: TypeAlias = _QuerySpecEntry | typing.Auxiliary[_QuerySpecEntry]
+QueriesSpec: TypeAlias = dict[str, dict[str, QuerySpecLeaf]]
+
+# Stage 2 (finalized): `CoordSpec` resolved to concrete `cx.Coordinate` via
+# `finalize_query_spec`; `OptionalSpec` and `cx.Field` entries are preserved.
+#
+# Use case: intermediate representation with fully specified shapes and
+# coordinates, e.g. for pre-allocating output schemas before data is loaded.
+_FinalizedQuerySpecEntry: TypeAlias = (
     cx.Coordinate
     | cx.Field
     | FieldInQuerySpec[cx.Coordinate]
     | OptionalSpec[FieldInQuerySpec[cx.Coordinate]]
 )
-FinalizedQuerySpec: TypeAlias = (
-    FinalizedQuerySpecEntry | typing.Auxiliary[FinalizedQuerySpecEntry]
+FinalizedQuerySpecLeaf: TypeAlias = (
+    _FinalizedQuerySpecEntry | typing.Auxiliary[_FinalizedQuerySpecEntry]
 )
-FinalizedQueriesSpec: TypeAlias = dict[str, dict[str, FinalizedQuerySpec]]
+FinalizedQueriesSpec: TypeAlias = dict[str, dict[str, FinalizedQuerySpecLeaf]]
+
+# Stage 3 (concrete): every leaf backs a concrete `cx.Coordinate` (`CoordSpec`,
+# `OptionalSpec`, and `cx.Field` are resolved/excluded; `FieldInQuerySpec` still
+# holds a coordinate placeholder rather than loaded `cx.Field` data).
+#
+# Use case: planning nested-scan rollouts (`scan_utils`) and trainer query
+# schedules, where every leaf needs a concrete coordinate with `TimeDelta`.
+_ConcreteQuerySpecEntry: TypeAlias = (
+    cx.Coordinate | FieldInQuerySpec[cx.Coordinate]
+)
+ConcreteQuerySpecLeaf: TypeAlias = (
+    _ConcreteQuerySpecEntry | typing.Auxiliary[_ConcreteQuerySpecEntry]
+)
+ConcreteQueriesSpec: TypeAlias = dict[str, dict[str, ConcreteQuerySpecLeaf]]
+
+# Read-only 1- or 2-level mapping of concrete query leaves (`{var: leaf}` or
+# `{dataset: {var: leaf}}`).
+#
+# Use case: `scan_utils` helpers that operate uniformly on flat per-dataset and
+# nested multi-dataset concrete specs.
+ConcreteSpecMapping: TypeAlias = (
+    Mapping[str, Mapping[str, ConcreteQuerySpecLeaf]]
+    | Mapping[str, ConcreteQuerySpecLeaf]
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -431,9 +473,9 @@ class ParsedQuerySpec:
     """Whether `observe` returns this entry."""
     return not self.auxiliary
 
-  def rewrap(self, value: cx.Coordinate | CoordSpec) -> QuerySpec:
+  def rewrap(self, value: cx.Coordinate | CoordSpec) -> QuerySpecLeaf:
     """Returns coordinate-like `value` wrapped like this entry."""
-    entry: QuerySpecEntry
+    entry: _QuerySpecEntry
     if self.optional:
       entry = OptionalSpec(FieldInQuerySpec(value))
     elif self.from_data:
@@ -464,7 +506,7 @@ class ParsedQuerySpec:
     return dataclasses.replace(self, optional=False, from_data=is_present)
 
 
-def parse_query_spec(spec: QuerySpec | FinalizedQuerySpec) -> ParsedQuerySpec:
+def parse_query_spec(spec: QuerySpecLeaf) -> ParsedQuerySpec:
   """Returns `spec` split into its innermost value and its wrappers.
 
   Args:
@@ -500,9 +542,9 @@ def parse_query_spec(spec: QuerySpec | FinalizedQuerySpec) -> ParsedQuerySpec:
 
 
 def finalize_query_spec(
-    query_spec: QuerySpec,
+    query_spec: QuerySpecLeaf,
     source_coord: cx.Coordinate | None,
-) -> FinalizedQuerySpec:
+) -> FinalizedQuerySpecLeaf:
   """Returns `query_spec` with its `CoordSpec` component finalized.
 
   Concrete `cx.Field` entries are returned unchanged. Wrappers, including
@@ -518,7 +560,7 @@ def finalize_query_spec(
   """
   parsed = parse_query_spec(query_spec)
   value = parsed.value
-  entry: FinalizedQuerySpecEntry
+  entry: _FinalizedQuerySpecEntry
   if cx.is_field(value):
     entry = value
   else:
@@ -572,7 +614,7 @@ def finalize_nested_spec(
 
 
 def filter_queries_spec(
-    queries_spec: Mapping[str, Mapping[str, QuerySpec]],
+    queries_spec: Mapping[str, Mapping[str, QuerySpecLeaf]],
     to_keep: Callable[[ParsedQuerySpec], bool],
 ) -> QueriesSpec:
   """Returns entries of `queries_spec` for which `to_keep` returns True.
@@ -599,7 +641,7 @@ def filter_queries_spec(
 
 def map_queries_spec(
     fn: Callable[[cx.Coordinate | CoordSpec], cx.Coordinate | CoordSpec],
-    queries_spec: Mapping[str, Mapping[str, QuerySpec]],
+    queries_spec: Mapping[str, Mapping[str, QuerySpecLeaf]],
 ) -> QueriesSpec:
   """Returns `queries_spec` with `fn` applied to the coordinates of entries.
 
@@ -615,7 +657,7 @@ def map_queries_spec(
     Queries spec with updated coordinates and the same wrappers.
   """
 
-  def map_entry(spec: QuerySpec) -> QuerySpec:
+  def map_entry(spec: QuerySpecLeaf) -> QuerySpecLeaf:
     parsed = parse_query_spec(spec)
     value = parsed.value
     if cx.is_field(value):
@@ -629,7 +671,7 @@ def map_queries_spec(
 
 
 def get_coord_types(
-    spec: cx.Coordinate | CoordLikeSpec | QuerySpec,
+    spec: cx.Coordinate | CoordLikeSpec | QuerySpecLeaf,
 ) -> tuple[type[cx.Coordinate], ...]:
   """Returns tuple of coordinate types present in an inputs or query `spec`."""
   if isinstance(spec, OptionalSpec):
@@ -728,7 +770,7 @@ def validate_inputs(
 
 def construct_query(
     inputs: typing.NestedFields,
-    queries_spec: Mapping[str, Mapping[str, QuerySpec]],
+    queries_spec: Mapping[str, Mapping[str, QuerySpecLeaf]],
 ) -> typing.Queries:
   """Constructs queries from `queries_spec`, taking fields from `inputs`.
 
