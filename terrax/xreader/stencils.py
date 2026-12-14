@@ -20,7 +20,7 @@ from typing import Generic, Literal, TypeVar
 import numpy as np
 
 
-T = TypeVar('T')
+T = TypeVar('T', int, float, np.timedelta64)
 
 
 def _divide_evenly(
@@ -74,9 +74,8 @@ class Stencil(Generic[T]):
     if self.closed not in {'left', 'right', 'both', 'neither'}:
       raise ValueError(f'invalid value for closed: {self.closed!r}')
     if self.start == self.stop:
-      if self.step != self.stop - self.start:  # check step is zero.  # pyrefly: ignore[unsupported-operation]
+      if self.step != self.stop - self.start:  # check step is zero.
         raise ValueError(
-            # pyrefly: ignore[unsupported-operation]
             'For single value stencil ``step`` must equal zero: '
             f'{self.step=} vs {self.stop - self.start=}'
         )
@@ -85,7 +84,7 @@ class Stencil(Generic[T]):
             'For single value stencil ``closed`` must be "both": '
             f'{self.closed=}'
         )
-    elif self.start > self.stop:  # pyrefly: ignore[unsupported-operation]
+    elif self.start > self.stop:
       raise ValueError(
           f'start must not be greater than stop: {self.start} vs {self.stop}'
       )
@@ -103,8 +102,12 @@ class Stencil(Generic[T]):
   @property
   def points(self) -> np.ndarray:
     """Returns the points at which the stencil is defined."""
-    num = _divide_evenly(self.stop - self.start, self.step) if self.step else 0  # pyrefly: ignore[bad-argument-type, unsupported-operation]
-    result = self.start + self.step * np.arange(num + 1)  # pyrefly: ignore[no-matching-overload]
+    num = (
+        _divide_evenly(self.stop - self.start, self.step).item()
+        if self.step
+        else 0
+    )
+    result = np.asarray(self.start) + np.asarray(self.step) * np.arange(num + 1)
     if not self.includes_start and self.step:
       result = result[1:]
     if not self.includes_stop and self.step:
