@@ -616,10 +616,11 @@ class InferenceRunner:
     retry_offset = attempt * total_realizations
     if self.ensemble_batch_size == 1:
       return cx.field(jax.random.fold_in(base_key, task_id + retry_offset))
+    assert realization_start is not None
     # Use individual task_ids for each realization in the batch.
     # This matches the RNG sequence of the unbatched execution setup.
     task_ids = (
-        realization_start  # pyrefly: ignore[unsupported-operation]
+        realization_start
         + np.arange(self.ensemble_batch_size)
         + init_time_index * self.ensemble_size
         + retry_offset
@@ -874,9 +875,13 @@ class InferenceRunner:
     logging.info('preparing DataTree for writing to zarr')
     trees = []
     for trajectory_slice in output_buffer:
-      if self.ensemble_size is not None and self.ensemble_batch_size > 1:
+      if (
+          realization_start is not None
+          and realization_end is not None
+          and self.ensemble_batch_size > 1
+      ):
         r_axis = cx.LabeledAxis(
-            'realization', np.arange(realization_start, realization_end)  # pyrefly: ignore[no-matching-overload]
+            'realization', np.arange(realization_start, realization_end)
         )
         trajectory_slice = cx.tag(trajectory_slice, r_axis)
 
@@ -910,10 +915,10 @@ class InferenceRunner:
               group_steps_written + group_steps_in_chunk,
           ),
       }
-      if realization_start is not None:
+      if realization_start is not None and realization_end is not None:
         if self.ensemble_batch_size == 1:
           child = _datatree_expand_dims(child, realization=[realization_start])
-        group_region['realization'] = slice(realization_start, realization_end)  # pyrefly: ignore[bad-assignment]
+        group_region['realization'] = slice(realization_start, realization_end)
 
       # Remove variables that don't have an init_time dimension.
       for node in child.subtree:

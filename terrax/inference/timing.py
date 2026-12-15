@@ -92,9 +92,9 @@ class Timer:
     self._start = self._counter()
 
   def finish_step(self):
-    if not self.running():
+    if self._start is None:
       raise RuntimeError('Timer is not running a step')
-    elapsed = self._counter() - self._start  # pyrefly: ignore[unsupported-operation]
+    elapsed = self._counter() - self._start
     self._last = elapsed
     self._total += elapsed
     self._start = None

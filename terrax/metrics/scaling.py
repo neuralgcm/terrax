@@ -371,8 +371,9 @@ class SigmoidWavenumberScaler(ScaleFactor):
         )
     elif self.cutoff_wavenumber is not None:
       return float(self.cutoff_wavenumber)
+    assert self.cutoff_fraction is not None
     grid_max_wavenumber = ylm_grid.total_wavenumbers - 2
-    return float(self.cutoff_fraction * grid_max_wavenumber)  # pyrefly: ignore[unsupported-operation]
+    return float(self.cutoff_fraction * grid_max_wavenumber)
 
   def scales(
       self,
@@ -446,7 +447,9 @@ class CoordinateMaskScaler(ScaleFactor):
     del field_name  # unused.
     all_masks = []
     for dim_name in self.mask_coord.dims:
-      in_context = context and dim_name in context
+      if dim_name is None:
+        raise ValueError(f'Unnamed dimension in {self.mask_coord=}.')
+      in_context = context is not None and dim_name in context
       in_field = dim_name in field.axes
 
       if in_context and in_field:
@@ -461,23 +464,24 @@ class CoordinateMaskScaler(ScaleFactor):
             f'Coordinate for {dim_name!r} not found on {field=} or in context.'
         )
 
-      mask_values_field = self.mask_coord.fields[dim_name]  # pyrefly: ignore[bad-index]
+      mask_values_field = self.mask_coord.fields[dim_name]
       if in_context:
-        current_value = context[dim_name]  # pyrefly: ignore[bad-index, unsupported-operation]
+        assert context is not None
+        current_value = context[dim_name]
         if current_value.ndim != 0:
           raise ValueError(
               f'Expected scalar {dim_name!r} in context, got '
               f'{current_value.shape=}'
           )
-        mask_values = mask_values_field.untag(dim_name)  # pyrefly: ignore[bad-argument-type]
+        mask_values = mask_values_field.untag(dim_name)
         with _maybe_compile_time_eval(current_value, mask_values):
           is_present = (current_value == mask_values).data.any()
           mask = cx.field(is_present)
         all_masks.append(mask)
       elif in_field:
-        coord_from_field = field.axes[dim_name]  # pyrefly: ignore[bad-index]
-        field_values = coord_from_field.fields[dim_name]  # pyrefly: ignore[bad-index]
-        mask_values_data = mask_values_field.untag(dim_name)  # pyrefly: ignore[bad-argument-type]
+        coord_from_field = field.axes[dim_name]
+        field_values = coord_from_field.fields[dim_name]
+        mask_values_data = mask_values_field.untag(dim_name)
         with jax.ensure_compile_time_eval():
           is_present_broadcasted = field_values == mask_values_data
           mask_for_dim = cx.cmap(lambda x: x.any())(is_present_broadcasted)

@@ -212,7 +212,7 @@ class _PrimitiveEquationsBase:
     if isinstance(levels, coordinates.SigmaLevels):
       self.dinosaur_coords = coordinate_systems.CoordinateSystem(
           horizontal=self.ylm_map.dinosaur_grid,
-          vertical=self.levels.sigma_levels,  # pyrefly: ignore[missing-attribute]
+          vertical=levels.sigma_levels,
           spmd_mesh=self.ylm_map.dinosaur_spmd_mesh,
       )
       if vertical_advection is None:
@@ -222,7 +222,7 @@ class _PrimitiveEquationsBase:
     elif isinstance(levels, coordinates.HybridLevels):
       self.dinosaur_coords = coordinate_systems.CoordinateSystem(
           horizontal=self.ylm_map.dinosaur_grid,
-          vertical=self.levels.hybrid_levels,  # pyrefly: ignore[missing-attribute]
+          vertical=levels.hybrid_levels,
           spmd_mesh=self.ylm_map.dinosaur_spmd_mesh,
       )
       if vertical_advection is None:
@@ -696,8 +696,8 @@ class HeldSuarezForcing(time_integrators.ExplicitODE):
     return volume_fields | {'log_surface_pressure': lsp}
 
   def explicit_terms(
-      self, state: primitive_equations.StateWithTime
-  ) -> primitive_equations.StateWithTime:
-    return self._from_primitive_equations_state(  # pyrefly: ignore[bad-return]
-        self.forcing.explicit_terms(self._to_primitive_equations_state(state))  # pyrefly: ignore[bad-argument-type]
+      self, state: dict[str, cx.Field]
+  ) -> dict[str, cx.Field]:
+    return self._from_primitive_equations_state(
+        self.forcing.explicit_terms(self._to_primitive_equations_state(state))
     )

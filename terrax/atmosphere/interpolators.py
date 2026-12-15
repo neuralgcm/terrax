@@ -168,7 +168,9 @@ class LinearOnPressure(nnx.Module):
     else:
       raise ValueError(f'Unknown extrapolation method "{self.extrapolation}".')
 
-  def interpolate_f(self, f: cx.Field, surface_pressure: cx.Field) -> cx.Field:
+  def interpolate_f(
+      self, f: cx.Field, surface_pressure: cx.Field | None = None
+  ) -> cx.Field:
     """Interpolate field `f` to `self.target_levels` levels."""
     canonical = cx.coords.canonicalize(f.coordinate)
     levels = [c for c in canonical if type(c) in self.supported_level_types]
@@ -250,7 +252,7 @@ class LinearOnPressure(nnx.Module):
     inputs = inputs.copy()  # avoid mutating inputs.
     surface_pressure = inputs.pop('surface_pressure', None)
     out = {
-        k: self.interpolate_f(v, surface_pressure) for k, v in inputs.items()  # pyrefly: ignore[bad-argument-type]
+        k: self.interpolate_f(v, surface_pressure) for k, v in inputs.items()
     }
     if self.include_surface_pressure_in_output and surface_pressure is not None:
       out['surface_pressure'] = surface_pressure
