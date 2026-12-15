@@ -1568,6 +1568,65 @@ def unroll_from_advance(
         'trim_last',
     ],
 )
+def unroll_observations(
+    model: InferenceModel,
+    initial_state: typing.SimulationState,
+    queries: tuple[typing.Queries, ...] | typing.Queries,
+    timedelta: tuple[np.timedelta64, ...] | np.timedelta64,
+    steps: int,
+    *,
+    process_observations_fn: Callable[[typing.Observation], Any] = lambda x: x,
+    dynamic_inputs: typing.Pytree | None = None,
+    prepend_init: bool = False,
+    trim_last: bool = False,
+) -> typing.Pytree:
+  """Unrolls a forecast and returns only the observation trajectory.
+
+  Equivalent to `unroll_from_advance(...)[1]`, but drops `final_state` inside
+  the JIT boundary so JAX/XLA dead-code elimination can prune diagnostics and
+  other state not required for `queries`.
+
+  Args:
+    model: The inference model to unroll.
+    initial_state: The starting state for the simulation.
+    queries: Single or nested queries specifying what to observe at each level
+      of nesting. If a tuple, it must have the same length as `timedelta`.
+      Entries wrapped in `typing.Auxiliary` are used but not returned.
+    timedelta: A single timedelta or a tuple of timedeltas specifying the
+      observation frequency. If a tuple, it must be ordered from finest to
+      coarsest frequency. Timedeltas must be congruent.
+    steps: The number of steps to take at the outermost timedelta level.
+    process_observations_fn: A function to post-process raw observations.
+    dynamic_inputs: Optional time-varying inputs for the model.
+    prepend_init: If True, includes observations at t=0 in the output.
+    trim_last: If True, excludes the last observation from the output.
+
+  Returns:
+    A trajectory of observations matching the requested queries and timedeltas.
+  """
+  _, unroll = unroll_from_advance(
+      model=model,
+      initial_state=initial_state,
+      queries=queries,
+      timedelta=timedelta,
+      steps=steps,
+      process_observations_fn=process_observations_fn,
+      dynamic_inputs=dynamic_inputs,
+      prepend_init=prepend_init,
+      trim_last=trim_last,
+  )
+  return unroll
+
+
+@_checked_jit(
+    static_argnames=[
+        'timedelta',
+        'steps',
+        'process_observations_fn',
+        'prepend_init',
+        'trim_last',
+    ],
+)
 def forecast_steps(
     model: InferenceModel,
     inputs: dict[str, dict[str, cx.Field]],
@@ -1622,6 +1681,68 @@ def forecast_steps(
       prepend_init=prepend_init,
       trim_last=trim_last,
   )
+
+
+@_checked_jit(
+    static_argnames=[
+        'timedelta',
+        'steps',
+        'process_observations_fn',
+        'prepend_init',
+        'trim_last',
+    ],
+)
+def forecast_observations(
+    model: InferenceModel,
+    inputs: dict[str, dict[str, cx.Field]],
+    queries: typing.Queries | tuple[typing.Queries, ...],
+    timedelta: np.timedelta64 | tuple[np.timedelta64, ...],
+    steps: int,
+    *,
+    dynamic_inputs: typing.Pytree | None = None,
+    rng: cx.Field | typing.PRNGKeyArray | None = None,
+    prepend_init: bool = False,
+    trim_last: bool = False,
+    process_observations_fn: Callable[[typing.Observation], Any] = lambda x: x,
+) -> typing.Pytree:
+  """Runs a forecast from inputs and returns only the observation trajectory.
+
+  Equivalent to `forecast_steps(...)[1]`, but drops `final_state` inside the
+  JIT boundary so JAX/XLA dead-code elimination can prune diagnostics and other
+  state not required for `queries`.
+
+  Args:
+    model: The inference model to unroll.
+    inputs: Input fields used for assimilation.
+    queries: Single or nested queries specifying what to observe at each level
+      of nesting. If a tuple, it must have the same length as `timedelta`.
+      Entries wrapped in `typing.Auxiliary` are used but not returned.
+    timedelta: A single timedelta or a tuple of timedeltas specifying the
+      observation frequency. If a tuple, it must be ordered from finest to
+      coarsest frequency. Timedeltas must be congruent.
+    steps: The number of steps at the outermost level.
+    dynamic_inputs: Optional time-varying inputs for the model.
+    rng: Optional random number generator state.
+    prepend_init: If True, includes observations at t=0 in the output.
+    trim_last: If True, excludes the last observation from the output.
+    process_observations_fn: A function to post-process raw observations.
+
+  Returns:
+    A trajectory of observations matching the requested queries and timedeltas.
+  """
+  _, unroll = forecast_steps(
+      model=model,
+      inputs=inputs,
+      queries=queries,
+      timedelta=timedelta,
+      steps=steps,
+      dynamic_inputs=dynamic_inputs,
+      rng=rng,
+      prepend_init=prepend_init,
+      trim_last=trim_last,
+      process_observations_fn=process_observations_fn,
+  )
+  return unroll
 
 
 def unroll_for_template(

@@ -25,6 +25,7 @@ import coordax as cx
 from flax import nnx
 import jax
 import numpy as np
+from terrax import inference
 from terrax.core import api
 from terrax.core import data_specs
 from terrax.core import dynamic_io
@@ -911,6 +912,12 @@ class AtomicWriteTest(absltest.TestCase):
         raise RuntimeError
     self.assertFalse(path.exists())
     self.assertEqual(os.listdir(path.parent), [])  # no temp files
+
+
+class PublicExportTest(absltest.TestCase):
+
+  def test_inference_runner_exported(self):
+    self.assertIs(inference.InferenceRunner, runnerlib.InferenceRunner)
 
 
 if __name__ == '__main__':

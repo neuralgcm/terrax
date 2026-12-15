@@ -601,6 +601,189 @@ class InferenceHelpersTest(parameterized.TestCase):
           trajectory['prognostics']['population'].coordinate, expected_coord
       )
 
+    with self.subTest('unroll_observations'):
+      state = self.model.assimilate(self.inputs, self.dynamic_inputs, self.rng)
+      _, expected = api.unroll_from_advance(
+          self.model,
+          initial_state=state,
+          timedelta=self.model.timestep,
+          steps=5,
+          queries={'prognostics': {'population': self.x}},
+          dynamic_inputs=self.dynamic_inputs,
+          prepend_init=prepend_init,
+          trim_last=trim_last,
+      )
+      obs_only = api.unroll_observations(
+          self.model,
+          initial_state=state,
+          timedelta=self.model.timestep,
+          steps=5,
+          queries={'prognostics': {'population': self.x}},
+          dynamic_inputs=self.dynamic_inputs,
+          prepend_init=prepend_init,
+          trim_last=trim_last,
+      )
+      chex.assert_trees_all_close(obs_only, expected)
+
+    with self.subTest('forecast_observations'):
+      _, expected = api.forecast_steps(
+          self.model,
+          inputs=self.inputs,
+          timedelta=self.model.timestep,
+          steps=5,
+          queries={'prognostics': {'population': self.x}},
+          dynamic_inputs=self.dynamic_inputs,
+          rng=self.rng,
+          prepend_init=prepend_init,
+          trim_last=trim_last,
+      )
+      obs_only = api.forecast_observations(
+          self.model,
+          inputs=self.inputs,
+          timedelta=self.model.timestep,
+          steps=5,
+          queries={'prognostics': {'population': self.x}},
+          dynamic_inputs=self.dynamic_inputs,
+          rng=self.rng,
+          prepend_init=prepend_init,
+          trim_last=trim_last,
+      )
+      chex.assert_trees_all_close(obs_only, expected)
+
+  def test_observations_wrappers_eliminate_unused_diagnostics(self):
+    """Tests that dropping final_state allows DCE of unqueried diagnostics."""
+
+    @nnx.dataclass
+    class _ModelWithUnusedDiagnostic(api.Model):
+      x: cx.Coordinate
+      state: typing.Prognostic = nnx.data(init=False)
+      unused_diag: typing.Diagnostic = nnx.data(init=False)
+
+      def __post_init__(self):
+        self.state = typing.Prognostic(
+            cx.field(jnp.zeros(self.x.shape), self.x)
+        )
+        self.unused_diag = typing.Diagnostic(
+            cx.field(jnp.zeros(self.x.shape), self.x)
+        )
+
+      def reset_diagnostic_state(self) -> None:
+        self.unused_diag.set_value(cx.field(jnp.zeros(self.x.shape), self.x))
+
+      def assimilate(self, inputs: typing.Observation) -> None:
+        self.state.set_value(inputs['state']['x'])
+
+      def advance(self) -> None:
+        val = self.state.get_value()
+        self.state.set_value(val + 1.0)
+        # Distinctive primitive (`cbrt`) used only to update the diagnostic.
+        diag_update = cx.cmap(jnp.cbrt)(val + 2.0)
+        self.unused_diag.set_value(self.unused_diag.get_value() + diag_update)
+
+      def observe(self, queries: typing.Queries) -> typing.Observation:
+        result = {}
+        if 'state' in queries:
+          result['state'] = {'x': self.state.get_value()}
+        if 'diag' in queries:
+          result['diag'] = {'d': self.unused_diag.get_value()}
+        return result
+
+      @property
+      def timestep(self) -> np.timedelta64:
+        return np.timedelta64(1, 'h')
+
+    inf_model = api.InferenceModel.from_model_api(
+        _ModelWithUnusedDiagnostic(x=self.x)
+    )
+    inputs = {'state': {'x': cx.field(jnp.ones(self.x.shape), self.x)}}
+    state_only_query = {'state': {'x': self.x}}
+    both_queries = {'state': {'x': self.x}, 'diag': {'d': self.x}}
+    td = np.timedelta64(2, 'h')
+
+    def _lower_text(fn, *args, **kwargs) -> str:
+      jitted = next(
+          cell.cell_contents
+          for cell in fn.__closure__
+          if hasattr(cell.cell_contents, 'lower')
+      )
+      return jitted.lower(*args, **kwargs).as_text()
+
+    with self.subTest('forecast_steps_keeps_unused_diagnostic'):
+      hlo = _lower_text(
+          api.forecast_steps,
+          inf_model,
+          inputs=inputs,
+          queries=state_only_query,
+          timedelta=td,
+          steps=2,
+      )
+      self.assertIn('cbrt', hlo)
+
+    with self.subTest('forecast_observations_eliminates_unused_diagnostic'):
+      hlo = _lower_text(
+          api.forecast_observations,
+          inf_model,
+          inputs=inputs,
+          queries=state_only_query,
+          timedelta=td,
+          steps=2,
+      )
+      self.assertNotIn('cbrt', hlo)
+
+    with self.subTest('unroll_observations_eliminates_unused_diagnostic'):
+      init_state = inf_model.assimilate(inputs)
+      hlo = _lower_text(
+          api.unroll_observations,
+          inf_model,
+          initial_state=init_state,
+          queries=state_only_query,
+          timedelta=td,
+          steps=2,
+      )
+      self.assertNotIn('cbrt', hlo)
+
+    with self.subTest('forecast_observations_retains_queried_diagnostic'):
+      hlo = _lower_text(
+          api.forecast_observations,
+          inf_model,
+          inputs=inputs,
+          queries=both_queries,
+          timedelta=td,
+          steps=2,
+      )
+      self.assertIn('cbrt', hlo)
+      _, expected = api.forecast_steps(
+          inf_model,
+          inputs=inputs,
+          queries=both_queries,
+          timedelta=td,
+          steps=2,
+      )
+      actual = api.forecast_observations(
+          inf_model,
+          inputs=inputs,
+          queries=both_queries,
+          timedelta=td,
+          steps=2,
+      )
+      chex.assert_trees_all_close(actual, expected)
+
+    with self.subTest('vmap_over_rng'):
+      keys = jax.random.split(jax.random.key(0), 2)
+      vmap_fn = jax.vmap(
+          lambda k: api.forecast_observations(
+              self.model,
+              inputs=self.inputs,
+              queries={'prognostics': {'population': self.x}},
+              timedelta=self.model.timestep,
+              steps=3,
+              dynamic_inputs=self.dynamic_inputs,
+              rng=k,
+          )
+      )
+      traj = vmap_fn(keys)
+      self.assertEqual(traj['prognostics']['population'].shape, (2, 3, 3))
+
   def test_unroll_from_advance_with_nested_timedeltas(self):
     """Tests unroll_from_advance with nested timedeltas."""
     state = self.model.assimilate(self.inputs, self.dynamic_inputs, self.rng)
