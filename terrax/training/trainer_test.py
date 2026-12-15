@@ -121,6 +121,50 @@ class TestLorenz96WithTwoScales(lorenz96.Lorenz96WithTwoScales):
     self.dummy_param = nnx.Param(jnp.array(0.0))
 
 
+class EncodedLorenz96(TestLorenz96):
+  """Lorenz96 with a trainable assimilation parameter and non-sim state."""
+
+  def __post_init__(self):
+    super().__post_init__()
+    self.encoder_scale = nnx.Param(jnp.array(1.1))
+    # Non-SimulationVariable state mutated in assimilate and read in advance.
+    self.assimilated_bias = nnx.Variable(jnp.array(0.0))
+
+  def assimilate(self, inputs: dict[str, dict[str, cx.Field]]) -> None:
+    super().assimilate(inputs)
+    self.x.set_value(self.x.get_value() * self.encoder_scale.get_value())
+    self.assimilated_bias.set_value(jnp.array(0.25))
+
+  def advance(self) -> None:
+    super().advance()
+    self.x.set_value(self.x.get_value() + self.assimilated_bias.get_value())
+
+
+class DetachingEncodedLorenz96(EncodedLorenz96):
+  """Reference model that detaches `x` every `detach_every_steps` advances."""
+
+  def __post_init__(self):
+    super().__post_init__()
+    self.detach_every_steps = 4
+    self.advances = typing.Prognostic(cx.field(jnp.zeros((), jnp.int32)))
+
+  def assimilate(self, inputs: dict[str, dict[str, cx.Field]]) -> None:
+    super().assimilate(inputs)
+    self.advances.set_value(cx.field(jnp.zeros((), jnp.int32)))
+
+  def advance(self) -> None:
+    count = self.advances.get_value().data
+    detach = (count > 0) & (count % self.detach_every_steps == 0)
+    self.x.set_value(
+        jax.tree.map(
+            lambda v: jnp.where(detach, jax.lax.stop_gradient(v), v),
+            self.x.get_value(),
+        )
+    )
+    super().advance()
+    self.advances.set_value(cx.field(count + 1))
+
+
 class InMemorySaver(trainer.OnlineMetricsSaver):
   """Online metrics saver that stores metrics in memory for testing."""
 
@@ -1389,6 +1433,325 @@ def _skip_without_wandb(test_case):
     message = 'wandb is not installed; skipping W&B tracking tests.'
     warnings.warn(message)
     test_case.skipTest(message)
+
+
+class DetachGradientsTest(parameterized.TestCase):
+  """Tests periodic gradient detaching."""
+
+  def setUp(self):
+    super().setUp()
+    self.test_dir = self.create_tempdir().full_path
+    self.k_axis = cx.LabeledAxis('k', np.arange(8))
+    helper = TrainerTest()
+    _, self.all_data = helper.create_model_and_data(
+        multiscale=False, add_fixed_point_obs_operator=True
+    )
+
+  def _make_model(self, model_cls=EncodedLorenz96, add_fixed_point=False):
+    model = model_cls(
+        k_axis=self.k_axis, dt=0.01, forcing=nnx.Param(jnp.array(10.0))
+    )
+    if add_fixed_point:
+      sel_point = transforms.Sel({'k': 4})
+      model.operators['fixed_point'] = (
+          observation_operators.TransformObservationOperator(sel_point)
+      )
+    return model
+
+  def _make_trainer(
+      self,
+      model,
+      num_slow_steps: int,
+      detach_gradients_every: np.timedelta64 | None = None,
+      *,
+      add_fixed_point: bool = False,
+      include_initial_loss: bool = False,
+      use_data_loading_callback: bool = False,
+      remat_detached_chunks: bool | None = None,
+  ):
+    dt_slow = model.timestep * 4
+    slow_td = coordinates.TimeDelta(
+        np.arange(num_slow_steps + 1) * dt_slow
+    )
+    inputs_spec = _construct_spec(model.inputs_spec, slow_td)
+    queries_spec = {'slow': {'x': data_specs.CoordSpec(self.k_axis)}}
+    if add_fixed_point:
+      fp_td = coordinates.TimeDelta(
+          np.arange(num_slow_steps // 2 + 1) * (dt_slow * 2)
+      )
+      inputs_spec['fixed_point'] = {
+          'x': cx.coords.compose(fp_td),
+          'time': cx.coords.compose(fp_td),
+      }
+      queries_spec['fixed_point'] = {'x': data_specs.CoordSpec(cx.Scalar())}
+    dyn_spec = _construct_spec(model.dynamic_inputs_spec, slow_td)
+
+    aggregator = aggregation.Aggregator(
+        dims_to_reduce=('ensemble', 'batch', 'k'),
+        weight_by=[],
+        scale_by=[scaling.LeadTimeScaler(base_squared_error_in_hours=1.0)],
+        skip_missing=True,
+    )
+    loss_eval = evaluators.Evaluator(
+        metrics={'crps': probabilistic_losses.CRPS()},
+        aggregators=aggregator,
+    )
+    if add_fixed_point:
+      fp_agg = aggregation.Aggregator(
+          dims_to_reduce=('ensemble', 'batch'),
+          weight_by=[],
+          skip_missing=True,
+      )
+      fp_eval = evaluators.Evaluator(
+          metrics={'crps': probabilistic_losses.CRPS()},
+          aggregators=fp_agg,
+      )
+      loss = evaluators.NestedEvaluators(
+          evaluators={'slow': loss_eval, 'fixed_point': fp_eval}
+      )
+    else:
+      loss = evaluators.FlattenedEvaluator(loss_eval)
+
+    time_sample_offset = dt_slow * 2 if add_fixed_point else dt_slow
+    stage = trainer.TrainStage(
+        duration=1,
+        inputs_spec=inputs_spec,
+        dynamic_inputs_spec=dyn_spec,
+        queries_spec=queries_spec,
+        loss=loss,
+        time_sample_offset=time_sample_offset,
+        batch_size_per_device=1,
+        shuffle_buffer_size=0,
+        train_time_slice=None,
+        eval_time_slice=None,
+        detach_gradients_every=detach_gradients_every,
+    )
+    eval_schema = trainer.EvalSchema(
+        cadence=1,
+        inputs_spec=inputs_spec,
+        dynamic_inputs_spec=dyn_spec,
+        queries_spec=queries_spec,
+        metrics_evaluator=None,
+        loss_evaluator=loss,
+        time_sample_offset=time_sample_offset,
+        batch_size_per_device=1,
+        num_batches=0,
+        train_time_slice=None,
+        eval_time_slice=None,
+        name='eval',
+    )
+    spmd_mesh = trainer.create_spmd_mesh(1, 1, 1, 1)
+    all_data = (
+        self.all_data if add_fixed_point else {'slow': self.all_data['slow']}
+    )
+    data_loader = data_loading.DataLoader(
+        all_data=all_data,
+        parallelism_mesh=trainer.create_training_mesh(
+            spmd_mesh, {'horizontal': {}}
+        ),
+        loading_partition_schema='horizontal',
+    )
+    if remat_detached_chunks is None:
+      remat_config = trainer.RematConfig()
+    else:
+      remat_config = trainer.RematConfig(
+          remat_detached_chunks=remat_detached_chunks
+      )
+    return trainer.RolloutTrainer(
+        experiment_dir=self.create_tempdir().full_path,
+        model=model,
+        data_loader=data_loader,
+        process_observations=transforms.Identity(),
+        calibration_modules=None,
+        train_schedule=trainer.TrainSchedule(stages=[stage]),
+        eval_schedule=trainer.EvalSchedule(stages=[eval_schema]),
+        # SGD with lr=1 makes (before - after) equal the gradient.
+        optimization_config=trainer.OptimizationConfig(
+            optax.sgd(1.0), ema_num_steps=1
+        ),
+        initial_checkpoint=None,
+        checkpoint_config=trainer.CheckpointConfig(
+            save_interval_steps=1,
+            keep_every_n_steps=1,
+            model_config_str='{}',
+        ),
+        auto_restart_config=trainer.AutoRestartConfig(),
+        remat_config=remat_config,
+        ensemble_axis=cx.SizedAxis('ensemble', 2),
+        online_metrics_saver=InMemorySaver(),
+        include_initial_loss=include_initial_loss,
+        use_data_loading_callback=use_data_loading_callback,
+    )
+
+  def _loss_and_gradient(self, model, num_slow_steps, detach_every, **kwargs):
+    rollout_trainer = self._make_trainer(
+        model, num_slow_steps, detach_every, **kwargs
+    )
+    _, _, state = rollout_trainer.initialize_experiment()
+    train_iter, train_step, _ = rollout_trainer.build_train_and_eval_iterators(
+        0
+    )
+    inputs, dynamic_data = next(train_iter)
+    updated, loss = train_step(state, 0, inputs, dynamic_data)
+    grad = jax.tree.map(
+        lambda before, after: np.asarray(before - after),
+        state.params,
+        updated.params,
+    )
+    return float(loss), {
+        jax.tree_util.keystr(path): leaf
+        for path, leaf in jax.tree_util.tree_leaves_with_path(grad)
+    }
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='existing_cadence_with_initial_loss',
+          num_slow_steps=4,
+          detach_slow_steps=1,
+          include_initial_loss=True,
+      ),
+      dict(
+          testcase_name='coarser_extra_cadence_with_callback',
+          num_slow_steps=6,
+          detach_slow_steps=2,
+          use_data_loading_callback=True,
+      ),
+      dict(
+          testcase_name='inner_cadence_with_coarser_outer_target',
+          num_slow_steps=6,
+          detach_slow_steps=1,
+          add_fixed_point=True,
+      ),
+      dict(
+          testcase_name='without_chunk_remat',
+          num_slow_steps=6,
+          detach_slow_steps=2,
+          remat_detached_chunks=False,
+      ),
+  )
+  def test_detach_gradients_matches_reference(
+      self,
+      num_slow_steps: int,
+      detach_slow_steps: int,
+      add_fixed_point: bool = False,
+      **kwargs,
+  ):
+    model = self._make_model(EncodedLorenz96, add_fixed_point=add_fixed_point)
+    dt_slow = model.timestep * 4
+    loss, detached_grad = self._loss_and_gradient(
+        model,
+        num_slow_steps,
+        dt_slow * detach_slow_steps,
+        add_fixed_point=add_fixed_point,
+        **kwargs,
+    )
+    ref_model = self._make_model(
+        DetachingEncodedLorenz96, add_fixed_point=add_fixed_point
+    )
+    ref_model.detach_every_steps = 4 * detach_slow_steps
+    ref_loss, ref_grad = self._loss_and_gradient(
+        ref_model,
+        num_slow_steps,
+        None,
+        add_fixed_point=add_fixed_point,
+        **kwargs,
+    )
+    whole_model = self._make_model(
+        EncodedLorenz96, add_fixed_point=add_fixed_point
+    )
+    _, whole_grad = self._loss_and_gradient(
+        whole_model,
+        num_slow_steps,
+        None,
+        add_fixed_point=add_fixed_point,
+        **kwargs,
+    )
+
+    np.testing.assert_allclose(loss, ref_loss, rtol=1e-6)
+    self.assertEqual(set(detached_grad), set(ref_grad))
+    for path, expected in ref_grad.items():
+      np.testing.assert_allclose(
+          detached_grad[path], expected, rtol=1e-5, err_msg=path
+      )
+    # Chunk 0 still trains assimilate params, while truncation alters gradients.
+    self.assertNotEqual(detached_grad["['encoder_scale'].value"], 0.0)
+    forcing = "['forcing'].value"
+    self.assertGreater(
+        abs(detached_grad[forcing] - whole_grad[forcing]),
+        1e-3 * abs(whole_grad[forcing]),
+    )
+
+  def test_detach_equal_to_rollout_matches_full_bptt(self):
+    model = self._make_model()
+    dt_slow = model.timestep * 4
+    loss_detach, grad_detach = self._loss_and_gradient(model, 4, dt_slow * 4)
+    loss_full, grad_full = self._loss_and_gradient(self._make_model(), 4, None)
+    np.testing.assert_allclose(loss_detach, loss_full, rtol=1e-6)
+    for path, expected in grad_full.items():
+      np.testing.assert_allclose(
+          grad_detach[path], expected, rtol=1e-6, err_msg=path
+      )
+
+  def test_remat_detached_chunks_applies_only_at_detach_level(self):
+    orig_remat, orig_scan = nnx.remat, nnx.scan
+
+    def rematted_scan_lengths(remat_detached_chunks):
+      rematted = []
+      lengths = []
+
+      def record_remat(fn, *args, **kwargs):
+        wrapped = orig_remat(fn, *args, **kwargs)
+        rematted.append(wrapped)
+        return wrapped
+
+      def record_scan(fn, *args, **kwargs):
+        if any(fn is r for r in rematted):
+          lengths.append(kwargs['length'])
+        return orig_scan(fn, *args, **kwargs)
+
+      model = self._make_model()
+      with (
+          mock.patch.object(nnx, 'remat', side_effect=record_remat),
+          mock.patch.object(nnx, 'scan', side_effect=record_scan),
+      ):
+        self._loss_and_gradient(
+            model,
+            num_slow_steps=6,
+            detach_every=model.timestep * 8,
+            remat_detached_chunks=remat_detached_chunks,
+        )
+      return lengths
+
+    # nested_steps = (4, 2, 3); detach cadence (8 * dt) is level 2 (length 3).
+    self.assertEqual(rematted_scan_lengths(None), [3])
+    self.assertEmpty(rematted_scan_lengths(False))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='smaller_than_timestep',
+          fast_steps=0,
+          expected_regex='must be at least model.timestep',
+      ),
+      dict(
+          testcase_name='incongruent_with_targets',
+          fast_steps=3,
+          expected_regex='deltas are not congruent',
+      ),
+      dict(
+          testcase_name='exceeds_rollout',
+          fast_steps=32,
+          expected_regex='deltas are not congruent',
+      ),
+  )
+  def test_detach_gradients_validates_cadence(
+      self, fast_steps: int, expected_regex: str
+  ):
+    model = self._make_model()
+    detach_every = model.timestep * fast_steps
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      self._make_trainer(
+          model, num_slow_steps=4, detach_gradients_every=detach_every
+      )
 
 
 if __name__ == '__main__':

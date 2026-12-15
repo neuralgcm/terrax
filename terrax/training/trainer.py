@@ -33,6 +33,7 @@ from jax import checkpoint_policies as cp  # pylint: disable=g-importing-member
 from jax.ad_checkpoint import checkpoint_name  # pylint: disable=g-importing-member
 from jax.experimental import compute_on
 from jax.experimental import multihost_utils
+import jax.numpy as jnp
 import jax.sharding
 import numpy as np
 import optax
@@ -247,12 +248,27 @@ def _untag_positional(inputs: PyTree, axis: cx.Coordinate) -> PyTree:
   return jax.tree.map(_untag, inputs, is_leaf=cx.is_field)
 
 
+def _detach_simulation_state(step_idx: int | jax.Array, model: api.Model):
+  """Detaches differentiable SimulationVariable state after step 0."""
+  detach = jnp.asarray(step_idx) > 0
+
+  def _maybe_detach(x):
+    if jnp.issubdtype(x.dtype, jnp.inexact):
+      return jnp.where(detach, jax.lax.stop_gradient(x), x)
+    return x
+
+  model_state = nnx.state(model, typing.SimulationVariable)
+  model_state = jax.tree.map(_maybe_detach, model_state)
+  nnx.update(model, model_state)
+
+
 def _prepare_inputs_and_targets(
     inputs: PyTree,
     model_dt: np.timedelta64,
     retrieve_fns: tuple[Callable[[int], PyTree], ...] | None,
     queries_spec: data_specs.QueriesSpec,
     batch_axis: cx.SizedAxis,
+    extra_dts: Sequence[np.timedelta64] = (),
 ) -> tuple[PyTree, PyTree | None]:
   """Prepares initial slice and targets for training/eval step."""
   if retrieve_fns is not None:
@@ -269,7 +285,10 @@ def _prepare_inputs_and_targets(
     # might contain a single timedelta value which is not sufficient to
     # resolve the number of steps.
     rollout_data = scan_utils.nest_data_for_scans(
-        rollout_data, model_dt, ref_t0=np.timedelta64(0, 's')
+        rollout_data,
+        model_dt,
+        ref_t0=np.timedelta64(0, 's'),
+        extra_dts=extra_dts,
     )
     rollout_data = _untag_positional(rollout_data, batch_axis)
   return init_slice, rollout_data
@@ -350,6 +369,7 @@ def create_nested_evaluators(
     evaluator: EvaluatorLike,
     nested_targets_specs: tuple[DataSpec, ...],
     dt: np.timedelta64,
+    extra_dts: Sequence[np.timedelta64] = (),
 ) -> tuple[EvaluatorLike, ...]:
   """Creates a tuple of evaluators with temporal context for nested scans.
 
@@ -363,6 +383,7 @@ def create_nested_evaluators(
     evaluator: Evaluator for which to create nested evaluators with context.
     nested_targets_specs: Targets specs for each scan level from inner to outer.
     dt: Model timestep that will be used as most inner step.
+    extra_dts: Optional extra scan cadences to include in the nesting.
 
   Returns:
     Tuple of nested evaluators with "timedelta" and "times" context fields.
@@ -405,7 +426,10 @@ def create_nested_evaluators(
       context_fields |= context_data
 
   nested_context_fields = scan_utils.nest_data_for_scans(
-      context_fields, dt=dt, ref_t0=np.timedelta64(0, 's')
+      context_fields,
+      dt=dt,
+      ref_t0=np.timedelta64(0, 's'),
+      extra_dts=extra_dts,
   )
   nested_context_fields = tuple(
       {k.removesuffix(f'_{i}'): _swap_replica(v) for k, v in d.items()}
@@ -758,6 +782,8 @@ class TrainStage:
   shuffle_buffer_size: int = 0
   dataset_rng_seed: int = 0
   random_process_rng_seed: int = 0
+  # If set, detaches SimulationVariable gradients at this cadence.
+  detach_gradients_every: np.timedelta64 | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -838,6 +864,7 @@ class RematConfig:
   observe_policy: str | None = None
   process_policy: str | None = None
   remat_collect_statistics: bool = False
+  remat_detached_chunks: bool = True
 
 
 @dataclasses.dataclass
@@ -922,6 +949,13 @@ class RolloutTrainer:
             ' that the `train_schedule_config` defines consistent'
             ' dynamic_inputs_spec.'
         ) from e
+      if stage.detach_gradients_every is not None:
+        rollout_spec = data_loading.select_query_data(
+            data_loading.sel_target_timedeltas(stage.inputs_spec),
+            stage.queries_spec,
+        )
+        extra_dts = self._detach_extra_dts(stage, rollout_spec)
+        self._get_nested_steps_and_specs(rollout_spec, extra_dts=extra_dts)
 
     self._checkpoint_dir = os.path.join(self.experiment_dir, 'checkpoints')
     epath.Path(self._checkpoint_dir).mkdir(
@@ -1018,14 +1052,37 @@ class RolloutTrainer:
     )
 
   def _get_nested_steps_and_specs[S: data_specs.ConcreteSpecMapping](
-      self, flat_spec: S
+      self,
+      flat_spec: S,
+      extra_dts: Sequence[np.timedelta64] = (),
   ) -> tuple[tuple[int, ...], tuple[S, ...]]:
     """Returns nested steps and specs from `flat_spec` with timedelta coords."""
     dt = self.model.timestep
     t0 = np.timedelta64(0, 's')
-    nested_specs = scan_utils.nested_scan_specs(flat_spec, dt=dt, ref_t0=t0)
-    steps = scan_utils.nested_scan_steps(flat_spec, dt=dt, ref_t0=t0)
+    nested_specs = scan_utils.nested_scan_specs(
+        flat_spec, dt=dt, ref_t0=t0, extra_dts=extra_dts
+    )
+    steps = scan_utils.nested_scan_steps(
+        flat_spec, dt=dt, ref_t0=t0, extra_dts=extra_dts
+    )
     return steps, nested_specs
+
+  def _detach_extra_dts(
+      self,
+      train_stage: TrainStage,
+      rollout_spec: data_specs.ConcreteSpecMapping,
+  ) -> tuple[np.timedelta64, ...]:
+    """Returns extra scan cadences for gradient detaching, if active."""
+    final_leadtime = scan_utils.shared_final_leadtime(rollout_spec)
+    detach_every = train_stage.detach_gradients_every
+    if detach_every is None or detach_every == final_leadtime:
+      return ()
+    if detach_every < self.model.timestep:
+      raise ValueError(
+          f'detach_gradients_every={detach_every} must be at least'
+          f' model.timestep={self.model.timestep}.'
+      )
+    return (detach_every,)
 
   def _setup_callbacks(
       self, stage: EvalSchema | TrainStage
@@ -1035,8 +1092,13 @@ class RolloutTrainer:
     data_spec = data_loading.select_query_data(
         rollout_spec, stage.queries_spec
     )
+    extra_dts = (
+        self._detach_extra_dts(stage, data_spec)
+        if isinstance(stage, TrainStage)
+        else ()
+    )
     nested_steps, nested_data_specs = self._get_nested_steps_and_specs(
-        data_spec
+        data_spec, extra_dts=extra_dts
     )
     # idx_steps starts with 1 for most frequent and follows the product of
     # nested step frequencies for each subsequent level.
@@ -1437,6 +1499,10 @@ class RolloutTrainer:
       process_fn: Callable[..., PyTree],
       process_obs: nnx.Module,
       batch_axis: cx.Coordinate | None,
+      nested_before_step_model_fns: (
+          Sequence[Callable[[int | jax.Array, api.Model], None] | None] | None
+      ) = None,
+      nested_remat_collect_stats: Sequence[bool] | None = None,
   ) -> Callable[..., Any]:
     """Recursively builds a nested scan function for collecting stats."""
     if nest_level == len(nested_steps):
@@ -1444,12 +1510,19 @@ class RolloutTrainer:
 
     length = nested_steps[nest_level]
     query_spec = nested_queries_spec[nest_level]
+    before_step_model_fn = (
+        nested_before_step_model_fns[nest_level]
+        if nested_before_step_model_fns is not None
+        else None
+    )
 
     def _collect_stats(
         carry, model, process_obs, loaded_targets_slice, evaluators_tuple
     ):
       # Unpack carry: idx, then tuple of agg_state one per evaluator.
       step_idx, agg_states_tuple = carry
+      if before_step_model_fn is not None:
+        before_step_model_fn(step_idx, model)
 
       # Extracting arguments for `fn` by separating current level values for
       # arguments that capture nesting: agg_states, targets, each evaluator tpl.
@@ -1504,9 +1577,13 @@ class RolloutTrainer:
 
       return (step_idx, tuple(combined_agg_states))
 
-    if self.remat_config.remat_collect_statistics:
+    should_remat = self.remat_config.remat_collect_statistics or (
+        nested_remat_collect_stats is not None
+        and nested_remat_collect_stats[nest_level]
+    )
+    if should_remat:
       # TODO(dkochkov): Consider adding more granular control for this remat.
-      _collect_stats = nnx.remat(_collect_stats)
+      _collect_stats = nnx.remat(_collect_stats, prevent_cse=False)
 
     collect_stats_scan = nnx.scan(
         _collect_stats, length=length, in_axes=in_axes, out_axes=out_axes
@@ -1525,6 +1602,8 @@ class RolloutTrainer:
         process_fn,
         process_obs,
         batch_axis,
+        nested_before_step_model_fns=nested_before_step_model_fns,
+        nested_remat_collect_stats=nested_remat_collect_stats,
     )
 
   @property
@@ -1620,21 +1699,51 @@ class RolloutTrainer:
     rollout_spec = data_loading.select_query_data(
         rollout_spec, train_stage.queries_spec
     )
-    _, nested_rollout_specs = self._get_nested_steps_and_specs(rollout_spec)
+    extra_dts = self._detach_extra_dts(train_stage, rollout_spec)
+    _, nested_rollout_specs = self._get_nested_steps_and_specs(
+        rollout_spec, extra_dts=extra_dts
+    )
     targets_spec = data_loading.select_targets(
         rollout_spec, train_stage.queries_spec
     )
-    _, nested_targets_spec = self._get_nested_steps_and_specs(targets_spec)
+    _, nested_targets_spec = self._get_nested_steps_and_specs(
+        targets_spec, extra_dts=extra_dts
+    )
     full_queries_spec = _construct_full_queries_spec(  # include timedelta now.
         rollout_spec, train_stage.queries_spec
     )
     nested_steps, nested_timed_queries_specs = self._get_nested_steps_and_specs(
-        full_queries_spec
+        full_queries_spec, extra_dts=extra_dts
     )
     nested_queries_specs = tuple(
         data_specs.map_queries_spec(_remove_timedelta, spec)
         for spec in nested_timed_queries_specs
     )
+    # Configure per-level model hooks and scan-level rematerialization for
+    # periodic gradient detaching (`TrainStage.detach_gradients_every`).
+    # Detaching at the start of the detach-cadence level (for `step_idx > 0`)
+    # keeps chunk-0 assimilation and coarser outer-target gradients intact,
+    # while rematerializing `_collect_stats` at that level lets XLA release
+    # activations across detached chunks.
+    nested_before_step_model_fns = None
+    nested_remat_collect_stats = None
+    if extra_dts:
+      (detach_every,) = extra_dts
+      level_dts = tuple(
+          self.model.timestep * math.prod(nested_steps[:i])
+          for i in range(len(nested_steps))
+      )
+      detach_level = next(
+          i for i, level_dt in enumerate(level_dts) if level_dt == detach_every
+      )
+      nested_before_step_model_fns = tuple(
+          _detach_simulation_state if i == detach_level else None
+          for i in range(len(nested_steps))
+      )
+      if self.remat_config.remat_detached_chunks:
+        nested_remat_collect_stats = tuple(
+            i == detach_level for i in range(len(nested_steps))
+        )
 
     # Setting up model components and helper functions.
     (
@@ -1656,6 +1765,7 @@ class RolloutTrainer:
           retrieve_fns,
           train_stage.queries_spec,
           batch_axis,  # pyrefly: ignore[bad-argument-type]
+          extra_dts=extra_dts,
       )
 
       # Initializing the model state.
@@ -1685,6 +1795,7 @@ class RolloutTrainer:
           loss_evaluator,
           nested_targets_spec,
           self.model.timestep,
+          extra_dts=extra_dts,
       )
       init_agg_states = self._create_initial_nested_agg_states(
           loss_evaluator,
@@ -1737,6 +1848,8 @@ class RolloutTrainer:
           process_fn=process_fn,
           process_obs=process_obs,
           batch_axis=batch_axis,
+          nested_before_step_model_fns=nested_before_step_model_fns,
+          nested_remat_collect_stats=nested_remat_collect_stats,
       )
 
       _, (loss_agg_state_tuple,) = scan_fn(
@@ -2071,7 +2184,7 @@ class RolloutTrainer:
         logging_stream.wait()
         step, experiment_state = self.reinitialize_for_nan_restart(target_step)
         # reset loss and prev_loss to non-NaN value to avoid faulty logging.
-        prev_loss = loss = 1.0
+        prev_loss = loss = 1.0  # pylint: disable=unused-variable
         if pbar is not None:
           pbar.n = step
           pbar.refresh()
