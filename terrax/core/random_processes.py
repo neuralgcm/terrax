@@ -976,7 +976,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       correlation_times: Sequence[
           typing.Numeric | typing.Quantity | np.timedelta64
       ],
-      correlation_lengths: typing.Numeric | typing.Quantity,
+      correlation_lengths: Sequence[typing.Numeric | typing.Quantity],
       variances: Sequence[float],
       sampler: Sampler,
       correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
@@ -990,7 +990,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       raise ValueError(f'collection_axis must be 1d, got {axis=}')
     [n_fields] = axis.shape
     init_specs = [correlation_times, correlation_lengths, variances]
-    if any(len(p) != n_fields for p in init_specs):  # pyrefly: ignore[bad-argument-type]
+    if any(len(p) != n_fields for p in init_specs):
       raise ValueError(
           'Argument lengths must match collection_axis size, but got: '
           f'{axis=} {init_specs=}'
@@ -1004,7 +1004,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
     corr_lengths = np.array(
         [
             units.maybe_nondimensionalize(length, sim_units)
-            for length in correlation_lengths  # pyrefly: ignore[not-iterable]
+            for length in correlation_lengths
         ]
     )
     vars_nondim = np.array(
@@ -1049,7 +1049,7 @@ class VectorizedGaussianRandomField(RandomProcessModule):
       correlation_times: Sequence[
           typing.Numeric | typing.Quantity | np.timedelta64
       ],
-      correlation_lengths: typing.Numeric | typing.Quantity,
+      correlation_lengths: Sequence[typing.Numeric | typing.Quantity],
       variances: Sequence[float],
       clip: float = 6.0,
       correlation_time_type: nnx.Param | RandomnessParam = RandomnessParam,
