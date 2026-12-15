@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
 from typing import Any
 from absl.testing import absltest
@@ -426,6 +427,99 @@ class InferenceModelApiTest(parameterized.TestCase):
         'JAX raised TypeError.* This often indicates uninitialized state',
     ):
       self.inference_model.assimilate(self.inputs, self.dynamic_inputs)
+
+  def test_config_metadata_hash_computed_once(self):
+    """Tests that config metadata hash is precomputed once on InferenceModel."""
+
+    class _CountingConfig:
+
+      def __init__(self, label: str):
+        self.label = label
+        self.str_calls = 0
+
+      def __str__(self) -> str:
+        self.str_calls += 1
+        return f'CountingConfig({self.label})'
+
+    cfg_a = _CountingConfig('a')
+    model_a = dataclasses.replace(self.inference_model, fiddle_config=cfg_a)
+    self.assertEqual(cfg_a.str_calls, 1)
+
+    @jax.jit
+    def get_param(m: api.InferenceModel):
+      return m.model_state
+
+    # Repeated flattens, treedef equality/hash, JIT calls, and state updates
+    # must reuse the precomputed metadata without re-stringifying the config.
+    for _ in range(3):
+      leaves, treedef = jax.tree.flatten(model_a)
+      _ = hash(treedef)
+      unflattened = jax.tree.unflatten(treedef, leaves)
+      self.assertEqual(jax.tree.structure(unflattened), treedef)
+      _ = get_param(model_a)
+    model_a_same_cfg = dataclasses.replace(
+        model_a, model_state=model_a.model_state
+    )
+    self.assertEqual(
+        jax.tree.structure(model_a_same_cfg), jax.tree.structure(model_a)
+    )
+    self.assertEqual(cfg_a.str_calls, 1)
+
+    with self.subTest('equal_distinct_configs_have_equal_treedef'):
+      cfg_a_copy = _CountingConfig('a')
+      model_a_copy = dataclasses.replace(
+          self.inference_model, fiddle_config=cfg_a_copy
+      )
+      self.assertEqual(
+          jax.tree.structure(model_a_copy), jax.tree.structure(model_a)
+      )
+      self.assertEqual(
+          hash(jax.tree.structure(model_a_copy)),
+          hash(jax.tree.structure(model_a)),
+      )
+      # PyTreeDef.__hash__ omits aux_data; exercise _OpaqueConfigMetadata hash
+      # directly so equality and hashing invariants are covered.
+      self.assertEqual(
+          model_a_copy._config_metadata,  # pylint: disable=protected-access
+          model_a._config_metadata,  # pylint: disable=protected-access
+      )
+      self.assertEqual(
+          hash(model_a_copy._config_metadata),  # pylint: disable=protected-access
+          hash(model_a._config_metadata),  # pylint: disable=protected-access
+      )
+      self.assertEqual(cfg_a.str_calls, 1)
+      self.assertEqual(cfg_a_copy.str_calls, 1)
+
+    with self.subTest('replacing_fiddle_config_recomputes_metadata'):
+      cfg_b = _CountingConfig('b')
+      model_b = dataclasses.replace(model_a, fiddle_config=cfg_b)
+      self.assertEqual(cfg_b.str_calls, 1)
+      self.assertNotEqual(
+          jax.tree.structure(model_b), jax.tree.structure(model_a)
+      )
+
+    with self.subTest('none_and_string_none_differ'):
+      model_none = dataclasses.replace(self.inference_model, fiddle_config=None)
+      model_str_none = dataclasses.replace(
+          self.inference_model, fiddle_config='None'
+      )
+      self.assertNotEqual(
+          jax.tree.structure(model_none), jax.tree.structure(model_str_none)
+      )
+      self.assertNotEqual(
+          model_none._config_metadata,  # pylint: disable=protected-access
+          model_str_none._config_metadata,  # pylint: disable=protected-access
+      )
+
+    with self.subTest('config_metadata_is_keyword_only'):
+      with self.assertRaises(TypeError):
+        api.InferenceModel(
+            self.inference_model.model_graph_def,
+            self.inference_model.model_state,
+            self.inference_model.dummy_simulation_state,
+            self.inference_model.fiddle_config,
+            None,
+        )
 
 
 class InferenceHelpersTest(parameterized.TestCase):

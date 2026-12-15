@@ -19,6 +19,7 @@ import abc
 from collections.abc import Mapping, Sequence
 import dataclasses
 import functools
+import hashlib
 import types
 from typing import Any, Callable
 
@@ -1074,6 +1075,20 @@ class InferenceModel:
   model_state: typing.Pytree  # this is model parameters which is a pytree;
   dummy_simulation_state: typing.Pytree
   fiddle_config: fdl.Config
+  _config_metadata: _OpaqueConfigMetadata | None = dataclasses.field(
+      default=None, repr=False, compare=False, kw_only=True
+  )
+
+  def __post_init__(self):
+    if (
+        self._config_metadata is None
+        or self._config_metadata.value is not self.fiddle_config
+    ):
+      object.__setattr__(
+          self,
+          '_config_metadata',
+          _OpaqueConfigMetadata(self.fiddle_config),
+      )
 
   def _dummy_model(self) -> Model:
     return nnx.merge(
@@ -1192,20 +1207,24 @@ class _OpaqueConfigMetadata:
 
   JAX requires that pytree metadata (aux_data) fields support equality
   checks and hashing. Some objects (e.g., Fiddle configs containing NumPy
-  arrays) fail these checks natively. This wrapper uses the string
-  representation of the wrapped value to enforce strict equality and hashing.
+  arrays) fail these checks natively, and formatting large Fiddle DAGs via
+  `str()` on every JIT dispatch can take seconds. This wrapper precomputes a
+  SHA-256 digest once at construction so equality and hashing are O(1).
   """
 
-  def __init__(self, value):
+  def __init__(self, value: Any):
     self.value = value
+    payload = f'{type(value).__module__}.{type(value).__qualname__}:{value}'
+    self._digest = hashlib.sha256(payload.encode('utf-8')).digest()
 
-  def __eq__(self, other):
-    return isinstance(other, _OpaqueConfigMetadata) and str(self.value) == str(
-        other.value
+  def __eq__(self, other: object) -> bool:
+    return (
+        isinstance(other, _OpaqueConfigMetadata)
+        and self._digest == other._digest
     )
 
-  def __hash__(self):
-    return hash(str(self.value))
+  def __hash__(self) -> int:
+    return hash(self._digest)
 
 
 def _inference_model_flatten(model: InferenceModel):
@@ -1218,7 +1237,7 @@ def _inference_model_flatten(model: InferenceModel):
       model.model_graph_def,
       dummy_sim_state_leaves,
       dummy_sim_state_treedef,
-      _OpaqueConfigMetadata(model.fiddle_config),
+      model._config_metadata,  # pylint: disable=protected-access
   )
   return children, aux_data
 
@@ -1242,6 +1261,7 @@ def _inference_model_unflatten(
       model_state=model_state,
       dummy_simulation_state=dummy_simulation_state,
       fiddle_config=opaque_fiddle_config.value,
+      _config_metadata=opaque_fiddle_config,
   )
 
 
