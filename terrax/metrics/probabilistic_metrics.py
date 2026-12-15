@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import dataclasses
 import functools
+import operator
 from typing import Literal
 import coordax as cx
 import jax
@@ -243,8 +244,10 @@ def _all_pairs_ens_spread(
     )
     return cx.cmap(jnp.mean)(kernel.untag(ens_dim))
 
-  total_spread = sum(shift_spread(s) for s in range(1, n))
-  return total_spread * (1.0 / (n - 1))  # pyrefly: ignore[bad-return]
+  total_spread = functools.reduce(
+      operator.add, (shift_spread(s) for s in range(1, n))
+  )
+  return total_spread * (1.0 / (n - 1))
 
 
 def _ring_chain_ens_spread(

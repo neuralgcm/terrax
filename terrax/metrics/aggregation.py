@@ -97,7 +97,10 @@ class AggregationState:
       cls, aggregation_states: Sequence[AggregationState]
   ) -> AggregationState:
     """Sums sequence of aggregation states."""
-    return sum(aggregation_states, start=cls.empty())  # pyrefly: ignore[no-matching-overload]
+    total = cls.empty()
+    for state in aggregation_states:
+      total = total + state
+    return total
 
   def mean_statistics(self) -> dict[str, dict[str, cx.Field]]:
     """Returns the statistics normalized by their corresponding weights."""
