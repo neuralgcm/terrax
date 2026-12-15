@@ -26,6 +26,20 @@ from terrax.core import spherical_harmonics
 from terrax.core import typing
 
 
+def _primitives(jaxpr) -> set[str]:
+  """Returns the names of the primitives of `jaxpr` and its sub-programs."""
+  names = set()
+  for eqn in jaxpr.eqns:
+    names.add(eqn.primitive.name)
+    for param in eqn.params.values():
+      for sub in param if isinstance(param, (tuple, list)) else (param,):
+        # Sub-programs are closed or open, depending on the primitive.
+        sub = getattr(sub, 'jaxpr', sub)
+        if hasattr(sub, 'eqns'):
+          names |= _primitives(sub)
+  return names
+
+
 class SphericalTransformsTest(parameterized.TestCase):
   """Tests FixedYlmMapping methods."""
 
@@ -617,8 +631,8 @@ class FourierMethodTest(parameterized.TestCase):
         (ylm_map.to_nodal_array, modal),
     ]:
       # An FFT is the `fft` primitive, which the matrix product does not use.
-      uses_fft = 'fft' in str(jax.make_jaxpr(transform)(x))
-      self.assertEqual(uses_fft, fourier_method == 'fft')
+      primitives = _primitives(jax.make_jaxpr(transform)(x).jaxpr)
+      self.assertEqual('fft' in primitives, fourier_method == 'fft')
 
   def test_methods_agree(self):
     matmul, fft = self._ylm_map('matmul'), self._ylm_map('fft')
