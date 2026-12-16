@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import functools
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Protocol, Sequence
 
 import coordax as cx
 from flax import nnx
@@ -27,11 +27,9 @@ import jax_datetime as jdt
 import jax_solar
 import numpy as np
 from terrax.core import coordinates
-from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import orographies
 from terrax.core import parallelism
-from terrax.core import random_processes
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import units
@@ -84,6 +82,22 @@ class LatitudeFeatures(transforms.PytreeTransformABC):
     return features
 
 
+class DiagnosticValuesSource(Protocol):
+  """What `DiagnosticValueFeatures` needs from its source of diagnostic values.
+
+  Every `terrax.core.diagnostics.DiagnosticModule` satisfies this protocol.
+
+  A source that is not an `nnx.Module` is a static attribute of the transform
+  that holds it: its values are constants of a jit-compiled function rather than
+  state, so it must not be mutated between calls. It is also not found by
+  utilities that look up `DiagnosticModule` instances in a model.
+  """
+
+  def diagnostic_values(self) -> typing.Pytree:
+    """Returns diagnostic values."""
+    ...
+
+
 @nnx.dataclass
 class DiagnosticValueFeatures(transforms.TransformABC):
   """Returns diagnostic values to be used as features.
@@ -91,10 +105,10 @@ class DiagnosticValueFeatures(transforms.TransformABC):
   Attributes:
     diagnostic_module: Source of diagnostic values, read by calling its
       `diagnostic_values` method. Typically a `DiagnosticModule`, but any object
-      that implements `diagnostics.DiagnosticValuesSource` can be used.
+      that implements `DiagnosticValuesSource` can be used.
   """
 
-  diagnostic_module: diagnostics.DiagnosticValuesSource
+  diagnostic_module: DiagnosticValuesSource
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     del inputs  # unused
@@ -121,6 +135,26 @@ class ObservationValueFeatures(transforms.TransformABC):
     return self.operator.observe(inputs, self.query)
 
 
+class RandomValuesSource(Protocol):
+  """What `RandomnessFeatures` needs from its source of random values.
+
+  Every `terrax.core.random_processes.RandomProcessModule` satisfies this
+  protocol.
+
+  A source that is not an `nnx.Module` is a static attribute of the transform
+  that holds it: its values are constants of a jit-compiled function rather than
+  state, so it must not be mutated between calls. It is also not found by
+  utilities that look up `RandomProcessModule` instances in a model.
+  """
+
+  def state_values(
+      self,
+      coord: cx.Coordinate | None = None,
+  ) -> cx.Field:
+    """Returns the values of the current random state evaluated on `coord`."""
+    ...
+
+
 @nnx.dataclass
 class RandomnessFeatures(transforms.TransformABC):
   """Returns values of a random process evaluated on a coordinate.
@@ -135,7 +169,7 @@ class RandomnessFeatures(transforms.TransformABC):
   Attributes:
     random_process: Random process evaluated via `state_values(coord)`.
       Typically a `RandomProcessModule`, but any object that implements
-      `random_processes.RandomValuesSource` can be used.
+      `RandomValuesSource` can be used.
     coord: Fixed coordinate on which the random process is evaluated. Exactly
       one of `coord` and `like` must be set.
     feature_name: Key under which the random values are returned.
@@ -144,7 +178,7 @@ class RandomnessFeatures(transforms.TransformABC):
       evaluation coordinate.
   """
 
-  random_process: random_processes.RandomValuesSource
+  random_process: RandomValuesSource
   coord: cx.Coordinate | None = None
   feature_name: str = 'randomness'
   like: str | None = None
