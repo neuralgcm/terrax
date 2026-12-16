@@ -640,6 +640,13 @@ class DataLoader:
     """JAX sharding mesh."""
     return self.parallelism_mesh.spmd_mesh if self.parallelism_mesh else None
 
+  @property
+  def _loading_partition_schema(self) -> str:
+    """Returns `loading_partition_schema` for sharded data loading."""
+    if self.loading_partition_schema is None:
+      raise ValueError('loading_partition_schema must be set when sharding.')
+    return self.loading_partition_schema
+
   @overload
   def make_batch_axis(self, batch_size_per_device: int) -> cx.SizedAxis:
     ...
@@ -681,7 +688,7 @@ class DataLoader:
         parallelism.CoordinateShard(
             ax,
             mesh.shape,
-            mesh.field_partitions[self.loading_partition_schema],  # pyrefly: ignore[bad-index]
+            mesh.field_partitions[self._loading_partition_schema],
         )
         for ax in coord.axes
     ])
@@ -851,7 +858,7 @@ class DataLoader:
       """Retrieves a global concrete array by stitching local shards."""
       get_out_spec = lambda f: parallelism.get_partition_spec(
           f.dims,
-          mesh.field_partitions[self.loading_partition_schema],  # pyrefly: ignore[bad-index]
+          mesh.field_partitions[self._loading_partition_schema],
       )
       out_specs = jax.tree.map(
           get_out_spec, data_slice_struct, is_leaf=cx.is_field
@@ -913,7 +920,7 @@ class DataLoader:
         data,
         specs,
         mesh_shape=mesh.spmd_mesh.shape,
-        dim_partitions=mesh.field_partitions[self.loading_partition_schema],  # pyrefly: ignore[bad-index]
+        dim_partitions=mesh.field_partitions[self._loading_partition_schema],
     )
 
   def _from_xarray_fn(
@@ -948,7 +955,7 @@ class DataLoader:
       return isinstance(x, dict) and any(isinstance(k, jax.Device) for k in x)
 
     unshard = functools.partial(
-        mesh.unshard, schema=self.loading_partition_schema  # pyrefly: ignore[bad-argument-type]
+        mesh.unshard, schema=self._loading_partition_schema
     )
     unsharded = jax.tree.map(unshard, pytree, is_leaf=is_leaf)
     return unsharded
@@ -973,7 +980,7 @@ class DataLoader:
 
     mesh = self.parallelism_mesh
     assert isinstance(mesh, parallelism.Mesh)  # guaranteed by spmd_mesh check.
-    partitions = mesh.field_partitions[self.loading_partition_schema]  # pyrefly: ignore[bad-index]
+    partitions = mesh.field_partitions[self._loading_partition_schema]
     # Dataset dims that may be split across devices. `batch` is not a dataset
     # dim (it is synthesized by batching below), hence it is prepended apart.
     shard_dims = self.shardable_dims
@@ -1061,7 +1068,7 @@ class DataLoader:
       batch_axis_shard = parallelism.CoordinateShard(
           batch_axis,
           spmd_mesh.shape,
-          mesh.field_partitions[self.loading_partition_schema],  # pyrefly: ignore[bad-index]
+          mesh.field_partitions[self._loading_partition_schema],
       )
 
     def prep_for_to_global_array(shards):

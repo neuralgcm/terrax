@@ -2191,7 +2191,8 @@ class RolloutTrainer:
 
       if (
           auto_restart.iteration
-          and step - self.max_lookback_interval > auto_restart.began_at  # pyrefly: ignore[unsupported-operation]
+          and auto_restart.began_at is not None
+          and step - self.max_lookback_interval > auto_restart.began_at
       ):
         logging.info(
             f'Significant progress made since {auto_restart.began_at=}.'
