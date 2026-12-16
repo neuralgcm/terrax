@@ -92,12 +92,15 @@ html_theme_options = {
     'source_repository': 'https://github.com/neuralgcm/terrax/',
     'source_branch': 'main',
     'source_directory': 'docs/',
+    'light_logo': 'terrax-logo-light.png',
+    'dark_logo': 'terrax-logo-dark.png',
 }
+html_favicon = '_static/terrax-logo-light.png'
 
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
 # so a file named 'default.css' will overwrite the builtin 'default.css'.
-# html_static_path = ['_static']
+html_static_path = ['_static']
 
 # -- Extension config
 
