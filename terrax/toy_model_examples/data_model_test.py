@@ -23,6 +23,7 @@ import numpy as np
 from terrax.core import coordinates
 from terrax.core import diagnostics
 from terrax.core import observation_operators
+from terrax.core import testing
 from terrax.core import transforms
 from terrax.toy_model_examples import data_model
 
@@ -137,8 +138,12 @@ class DataModelTest(parameterized.TestCase):
         }
     })
 
-    for _ in range(total_steps):
-      model.advance()
+    def advance_all_steps():
+      for _ in range(total_steps):
+        model.advance()
+
+    # Dynamic inputs and other non-simulation state are unchanged by the run.
+    testing.assert_only_simulation_state_changes(model, advance_all_steps)
 
     # The last completed window covers steps 4, 5 and 6, i.e. the aggregate is
     # right-closed: it excludes the state at the start of the window.
