@@ -316,7 +316,7 @@ class Broadcast(PytreeTransformABC):
     # safe to attempt broadcasting to a field with largest ndim. If coordinates
     # do not align, an error will be raised during broadcasting.
     ndims = {k: v.ndim for k, v in inputs.items()}
-    ref = inputs[max(ndims, key=ndims.get)]  # get key of the largest ndim.  # pyrefly: ignore[no-matching-overload]
+    ref = inputs[max(ndims, key=ndims.__getitem__)]  # largest ndim key.
     return {k: v.broadcast_like(ref) for k, v in inputs.items()}
 
 
@@ -820,23 +820,19 @@ def _get_shared_axis(
   if isinstance(axis, cx.Coordinate) and axis.ndim != 1:
     raise ValueError(f'shared axis must be 1d, got {axis.ndim=}')
   ax_name = axis if isinstance(axis, str) else axis.dims[0]
-  candidates = set(
-      v.axes.get(ax_name, ax_name if ax_name in v.dims else None)  # pyrefly: ignore[no-matching-overload]
-      for v in inputs.values()
-  )
-  candidates = candidates | set([ax_name])  # add fallback to ax_name.
-  if None in candidates:
+  if ax_name is None:
+    raise ValueError(f'shared axis must be named, got {axis=}')
+  if any(ax_name not in v.dims for v in inputs.values()):
     raise ValueError(
         f'Cannot get shared axis for dim {ax_name} in {inputs=} because it is '
         'not present in all fields.'
     )
-  ax = ax_name
-  candidates.remove(ax_name)  # guaranteed to be present since added explicitly.
+  candidates = {v.axes[ax_name] for v in inputs.values() if ax_name in v.axes}
   if len(candidates) > 1:
     raise ValueError(f'Encountered multiple {candidates=} for axis {ax_name}')
   if len(candidates) == 1:
-    ax = candidates.pop()
-  return ax  # pyrefly: ignore[bad-return]
+    return candidates.pop()
+  return ax_name
 
 
 @nnx.dataclass
