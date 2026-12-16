@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import logging
 import math
-from typing import Any, cast
+from typing import Any, cast, overload
 
 import coordax as cx
 import grain.python as grain
@@ -640,9 +640,23 @@ class DataLoader:
     """JAX sharding mesh."""
     return self.parallelism_mesh.spmd_mesh if self.parallelism_mesh else None
 
+  @overload
+  def make_batch_axis(self, batch_size_per_device: int) -> cx.SizedAxis:
+    ...
+
+  @overload
+  def make_batch_axis(self, batch_size_per_device: None) -> None:
+    ...
+
+  @overload
   def make_batch_axis(
       self, batch_size_per_device: int | None
-  ) -> cx.Coordinate | None:
+  ) -> cx.SizedAxis | None:
+    ...
+
+  def make_batch_axis(
+      self, batch_size_per_device: int | None
+  ) -> cx.SizedAxis | None:
     """Computes batch axis."""
     if batch_size_per_device is None:
       return None
@@ -965,7 +979,7 @@ class DataLoader:
     shard_dims = self.shardable_dims
     if batch_axis is not None:
       batch_spec = (partitions['batch'],)
-      batch_shape = (batch_axis.size,)  # pyrefly: ignore[missing-attribute]
+      batch_shape = (batch_axis.size,)
     else:
       batch_spec, batch_shape = (), ()
 
@@ -1043,9 +1057,9 @@ class DataLoader:
           shard_dataset[name] = ds.isel(indexers, missing_dims='ignore')
       shard_data.append(read_shard(shard_dataset, shard_index))
 
-    if batch_size_per_device is not None:
+    if batch_axis is not None:
       batch_axis_shard = parallelism.CoordinateShard(
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
+          batch_axis,
           spmd_mesh.shape,
           mesh.field_partitions[self.loading_partition_schema],  # pyrefly: ignore[bad-index]
       )
@@ -1223,8 +1237,7 @@ class DataLoader:
 
     if batch_size_per_device is not None:
       batch_axis = self.make_batch_axis(batch_size_per_device)
-      assert batch_axis is not None
-      total_sample_count = batch_axis.size  # pyrefly: ignore[missing-attribute]
+      total_sample_count = batch_axis.size
     else:
       batch_axis = None
       total_sample_count = 1

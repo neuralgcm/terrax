@@ -1498,7 +1498,7 @@ class RolloutTrainer:
       observe_fn: Callable[..., PyTree],
       process_fn: Callable[..., PyTree],
       process_obs: nnx.Module,
-      batch_axis: cx.Coordinate | None,
+      batch_axis: cx.SizedAxis,
       nested_before_step_model_fns: (
           Sequence[Callable[[int | jax.Array, api.Model], None] | None] | None
       ) = None,
@@ -1565,7 +1565,7 @@ class RolloutTrainer:
           run_evaluator_fn=self.run_evaluator,
           combine_agg_states_fn=self.combine_agg_states,
           training_mesh=self.training_mesh,
-          batch_axis=batch_axis,  # pyrefly: ignore[bad-argument-type]
+          batch_axis=batch_axis,
       )
 
       # Combine inner and current agg states.
@@ -1764,7 +1764,7 @@ class RolloutTrainer:
           self.model.timestep,
           retrieve_fns,
           train_stage.queries_spec,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
+          batch_axis,
           extra_dts=extra_dts,
       )
 
@@ -1782,7 +1782,7 @@ class RolloutTrainer:
           rng,
           init_slice,
           dynamic_data,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
+          batch_axis,
           ensemble_axis,
       )
       eb_model_state = nnx.state(eb_model, typing.SimulationVariable)
@@ -1873,7 +1873,7 @@ class RolloutTrainer:
     def train_step(experiment_state, step, inputs, dynamic_data):
       opt_state, params, ema_state, non_params = experiment_state
       rng = train_utils.batch_and_ensemble_parallel_rng_key(
-          batch_size=batch_axis.size,  # pyrefly: ignore[missing-attribute]
+          batch_size=batch_axis.size,
           ensemble_size=self.ensemble_axis.size,
           seeds=(train_stage.random_process_rng_seed, step),
           mesh=self.spmd_mesh,
@@ -1955,12 +1955,12 @@ class RolloutTrainer:
           self.model.timestep,
           retrieve_fns,
           eval_schema.queries_spec,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
+          batch_axis,
       )
 
       # Initializing the model state.
       [batch_size], [ensemble_size] = (
-          batch_axis.shape,  # pyrefly: ignore[missing-attribute]
+          batch_axis.shape,
           ensemble_axis.shape,
       )
       rng = train_utils.batch_and_ensemble_parallel_rng_key(
@@ -1983,7 +1983,7 @@ class RolloutTrainer:
           rng,
           init_slice,
           dynamic_data,
-          batch_axis,  # pyrefly: ignore[bad-argument-type]
+          batch_axis,
           ensemble_axis,
       )
       evaluators_seq, agg_states_seq = [], []
