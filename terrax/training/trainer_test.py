@@ -1182,6 +1182,42 @@ class TrainerTest(parameterized.TestCase):
           float(model.forcing.get_value()), source_forcing
       )
 
+  def test_vectorized_model_has_batch_outside_ensemble(self):
+    batch_axis = cx.SizedAxis('batch', 3)
+    ensemble_axis = cx.SizedAxis('ensemble', 2)
+    k = cx.LabeledAxis('k', np.arange(8))
+    model = TestLorenz96(k_axis=k, dt=0.01, forcing=nnx.Param(10.0))
+    dummy_dt = coordinates.TimeDelta(np.timedelta64(0, 's') * np.arange(1))
+    x = np.random.default_rng(0).normal(size=(3, 1, 8)).astype(np.float32)
+    t0 = jdt.Datetime.from_isoformat('2000-01-01')[None]
+    times = jax.tree.map(lambda a: jnp.broadcast_to(a, (3, 1)), t0)
+    init_slice = {
+        'slow': {
+            'x': cx.field(x, batch_axis, dummy_dt, k),
+            'time': cx.field(times, batch_axis, dummy_dt),
+        }
+    }
+    rng = cx.field(
+        train_utils.batch_and_ensemble_parallel_rng_key(3, 2, (0,), None),
+        batch_axis,
+        ensemble_axis,
+    )
+    vectorized = trainer.RolloutTrainer._initialize_vectorized_model(
+        None, model, rng, init_slice, {}, batch_axis, ensemble_axis
+    )
+    vectorized.advance()
+    fields = jax.tree.leaves(
+        nnx.state(vectorized, typing.Prognostic),
+        is_leaf=lambda leaf: isinstance(leaf, cx.Field),
+    )
+    [x_field] = [f for f in fields if 'k' in f.dims]
+    # The batch axis, which data parallelism splits, is the outer vmap.
+    self.assertEqual(x_field.dims, ('batch', 'ensemble', 'k'))
+    for e in range(2):
+      np.testing.assert_allclose(
+          x_field.data[:, e], x_field.data[:, 0], rtol=1e-6
+      )
+
   def test_ensure_replicated(self):
     mesh = jax.sharding.Mesh(jax.devices()[:1], ('batch',))
     replicated_sharding = jax.sharding.NamedSharding(
