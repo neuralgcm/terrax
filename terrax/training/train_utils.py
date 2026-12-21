@@ -60,7 +60,7 @@ def combine_rng_seeds(*seeds: int) -> int:
   # Put the seeds on the first CPU device so that JAX runs the entire
   # computation on the CPU.
   seeds = _to_cpu(np.array(seeds))
-  return int(_combine_rng_seeds(seeds))
+  return int(_combine_rng_seeds(seeds))  # pyrefly: ignore[bad-argument-type]
 
 
 def ensure_sharded_rng_key(
