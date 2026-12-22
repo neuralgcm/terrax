@@ -27,6 +27,7 @@ from terrax.core import typing
 
 SphericalHarmonicMethods = Literal['fast', 'real']
 TruncationRules = Literal['linear', 'cubic']
+FourierMethods = Literal['matmul', 'fft']
 Grid = spherical_harmonic.Grid
 FastSphericalHarmonics = spherical_harmonic.FastSphericalHarmonics
 RealSphericalHarmonics = spherical_harmonic.RealSphericalHarmonics
@@ -179,6 +180,41 @@ MODAL_SHAPE_TO_GRID = {
 }
 
 
+def _validate_fourier_method(
+    fourier_method: FourierMethods | None,
+    spherical_harmonics_method: SphericalHarmonicMethods,
+) -> None:
+  """Raises if `fourier_method` is not an option of the spherical harmonics."""
+  if fourier_method is None:
+    return
+  if fourier_method not in ('matmul', 'fft'):
+    raise ValueError(
+        f"fourier_method must be 'matmul', 'fft' or None, got"
+        f' {fourier_method!r}.'
+    )
+  if spherical_harmonics_method != 'fast':
+    raise ValueError(
+        "fourier_method is an option of the 'fast' spherical harmonics, got"
+        f' {fourier_method=} with {spherical_harmonics_method=}.'
+    )
+
+
+@functools.cache
+def _spherical_harmonics_impl(
+    spherical_harmonics_method: SphericalHarmonicMethods,
+    fourier_method: FourierMethods | None,
+) -> spherical_harmonic.SphericalHarmonicsImpl:
+  """Returns the implementation of a method, with `fourier_method` if set.
+
+  Cached so that equal arguments give the same object: a `functools.partial`
+  compares by identity, and dinosaur grids compare their implementations.
+  """
+  impl = coordinates.SPHERICAL_HARMONICS_METHODS[spherical_harmonics_method]
+  if fourier_method is None:
+    return impl
+  return functools.partial(impl, fourier_method=fourier_method)
+
+
 @dataclasses.dataclass(frozen=True)
 class FixedYlmMapping:
   """Fixed spherical harmonic transform specified by grids.
@@ -198,6 +234,13 @@ class FixedYlmMapping:
       defers to the subclass default (numpy). Since a ``FixedYlmMapping`` caches
       its ``dinosaur_grid``, setting this to ``True`` is safe: the basis is
       allocated once and shared across all transform operations.
+    fourier_method: how the 'fast' spherical harmonics compute their Fourier
+      transforms: ``'matmul'`` by an explicit matrix product, or ``'fft'``.
+      ``None`` (default) defers to dinosaur's choice, which is ``'fft'`` on GPU
+      when ``dinosaur_spmd_mesh`` is ``None`` and ``'matmul'`` otherwise. XLA
+      cannot partition an FFT over the devices of a mesh, so pass ``'matmul'``
+      to transform arrays whose other dimensions, such as batch or ensemble,
+      are sharded. Only for ``ylm_grid.spherical_harmonics_method == 'fast'``.
   """
 
   lon_lat_grid: coordinates.LonLatGrid
@@ -211,6 +254,12 @@ class FixedYlmMapping:
   latitude_key: str = 'latitude'
   radius: float = 1.0
   basis_as_jax_arrays: bool | None = None
+  fourier_method: FourierMethods | None = None
+
+  def __post_init__(self):
+    _validate_fourier_method(
+        self.fourier_method, self.ylm_grid.spherical_harmonics_method
+    )
 
   @property
   def dinosaur_spmd_mesh(self) -> jax.sharding.Mesh | None:
@@ -227,9 +276,9 @@ class FixedYlmMapping:
   @functools.cached_property
   def dinosaur_grid(self) -> spherical_harmonic.Grid:
     """Returns the underlying `dinosaur.spherical_harmonic.Grid`."""
-    method = coordinates.SPHERICAL_HARMONICS_METHODS[
-        self.ylm_grid.spherical_harmonics_method
-    ]
+    method = _spherical_harmonics_impl(
+        self.ylm_grid.spherical_harmonics_method, self.fourier_method
+    )
     grid = spherical_harmonic.Grid(
         longitude_wavenumbers=self.ylm_grid.longitude_wavenumbers,
         total_wavenumbers=self.ylm_grid.total_wavenumbers,
@@ -423,6 +472,10 @@ class YlmMapper:
       are stored as ``jax.Array`` or as numpy arrays. Passed through to
       ``FixedYlmMapping`` instances created by this mapper. See
       ``FixedYlmMapping.basis_as_jax_arrays`` for details.
+    fourier_method: how the 'fast' spherical harmonics compute their Fourier
+      transforms, ``'matmul'`` or ``'fft'``. Passed through to
+      ``FixedYlmMapping`` instances created by this mapper. See
+      ``FixedYlmMapping.fourier_method`` for details.
   """
 
   truncation_rule: TruncationRules = 'cubic'
@@ -436,6 +489,12 @@ class YlmMapper:
   latitude_key: str = 'latitude'
   radius: float = 1.0
   basis_as_jax_arrays: bool | None = None
+  fourier_method: FourierMethods | None = None
+
+  def __post_init__(self):
+    _validate_fourier_method(
+        self.fourier_method, self.spherical_harmonics_method
+    )
 
   @property
   def dinosaur_spmd_mesh(self) -> jax.sharding.Mesh | None:
@@ -510,6 +569,7 @@ class YlmMapper:
         latitude_key=self.latitude_key,
         radius=self.radius,
         basis_as_jax_arrays=self.basis_as_jax_arrays,
+        fourier_method=self.fourier_method,
     )
 
   @overload

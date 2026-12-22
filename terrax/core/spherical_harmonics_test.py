@@ -26,6 +26,20 @@ from terrax.core import spherical_harmonics
 from terrax.core import typing
 
 
+def _primitives(jaxpr) -> set[str]:
+  """Returns the names of the primitives of `jaxpr` and its sub-programs."""
+  names = set()
+  for eqn in jaxpr.eqns:
+    names.add(eqn.primitive.name)
+    for param in eqn.params.values():
+      for sub in param if isinstance(param, (tuple, list)) else (param,):
+        # Sub-programs are closed or open, depending on the primitive.
+        sub = getattr(sub, 'jaxpr', sub)
+        if hasattr(sub, 'eqns'):
+          names |= _primitives(sub)
+  return names
+
+
 class SphericalTransformsTest(parameterized.TestCase):
   """Tests FixedYlmMapping methods."""
 
@@ -591,6 +605,98 @@ class EquiangularGridsTest(parameterized.TestCase):
         map_1.dinosaur_grid.spherical_harmonics.basis.p,
         map_2.dinosaur_grid.spherical_harmonics.basis.p,
     )
+
+
+class FourierMethodTest(parameterized.TestCase):
+  """Tests the `fourier_method` option of FixedYlmMapping and YlmMapper."""
+
+  def _ylm_map(self, fourier_method):
+    return spherical_harmonics.FixedYlmMapping(
+        lon_lat_grid=coordinates.LonLatGrid.TL63(),
+        ylm_grid=coordinates.SphericalHarmonicGrid.TL63(
+            spherical_harmonics_method='fast'
+        ),
+        fourier_method=fourier_method,
+    )
+
+  @parameterized.parameters('matmul', 'fft')
+  def test_sets_method_of_transforms(self, fourier_method):
+    ylm_map = self._ylm_map(fourier_method)
+    harmonics = ylm_map.dinosaur_grid.spherical_harmonics
+    self.assertEqual(harmonics.resolved_fourier_method, fourier_method)
+    nodal = np.ones(ylm_map.lon_lat_grid.shape, np.float32)
+    modal = np.ones(ylm_map.ylm_grid.shape, np.float32)
+    for transform, x in [
+        (ylm_map.to_modal_array, nodal),
+        (ylm_map.to_nodal_array, modal),
+    ]:
+      # An FFT is the `fft` primitive, which the matrix product does not use.
+      primitives = _primitives(jax.make_jaxpr(transform)(x).jaxpr)
+      self.assertEqual('fft' in primitives, fourier_method == 'fft')
+
+  def test_methods_agree(self):
+    matmul, fft = self._ylm_map('matmul'), self._ylm_map('fft')
+    rng = np.random.default_rng(0)
+    nodal = rng.standard_normal(matmul.lon_lat_grid.shape).astype(np.float32)
+    # The methods differ by float32 rounding: each coefficient sums 128 x 64
+    # products of magnitudes of at most 1, so errors are a small multiple of
+    # 1e-7 of the largest coefficient, far within 1e-4 of it.
+    modal = np.asarray(fft.to_modal_array(nodal))
+    np.testing.assert_allclose(
+        matmul.to_modal_array(nodal), modal, atol=1e-4 * np.abs(modal).max()
+    )
+    restored = np.asarray(fft.to_nodal_array(modal))
+    np.testing.assert_allclose(
+        matmul.to_nodal_array(modal),
+        restored,
+        atol=1e-4 * np.abs(restored).max(),
+    )
+
+  def test_default_defers_to_dinosaur(self):
+    harmonics = self._ylm_map(None).dinosaur_grid.spherical_harmonics
+    self.assertIsNone(harmonics.fourier_method)
+
+  def test_equal_mappings_have_equal_dinosaur_grids(self):
+    self.assertEqual(
+        self._ylm_map('matmul').dinosaur_grid,
+        self._ylm_map('matmul').dinosaur_grid,
+    )
+
+  def test_ylm_mapper_passes_method_to_its_mappings(self):
+    ylm_mapper = spherical_harmonics.YlmMapper(
+        truncation_rule='linear', fourier_method='matmul'
+    )
+    grid = coordinates.LonLatGrid.TL63()
+    ylm_map = ylm_mapper.ylm_map(grid)
+    self.assertEqual(ylm_map.fourier_method, 'matmul')
+    self.assertEqual(
+        ylm_map.dinosaur_grid.spherical_harmonics.fourier_method, 'matmul'
+    )
+    # The mapper still matches grids by its truncation rule.
+    self.assertEqual(
+        ylm_mapper.modal_grid(grid),
+        spherical_harmonics.YlmMapper(truncation_rule='linear').modal_grid(
+            grid
+        ),
+    )
+
+  def test_real_spherical_harmonics_have_no_fourier_method(self):
+    with self.assertRaisesRegex(ValueError, "option of the 'fast'"):
+      spherical_harmonics.FixedYlmMapping(
+          lon_lat_grid=coordinates.LonLatGrid.TL63(),
+          ylm_grid=coordinates.SphericalHarmonicGrid.TL63(
+              spherical_harmonics_method='real'
+          ),
+          fourier_method='matmul',
+      )
+    with self.assertRaisesRegex(ValueError, "option of the 'fast'"):
+      spherical_harmonics.YlmMapper(
+          spherical_harmonics_method='real', fourier_method='matmul'
+      )
+
+  def test_unknown_fourier_method_raises(self):
+    with self.assertRaisesRegex(ValueError, 'fourier_method must be'):
+      self._ylm_map('dft')
 
 
 if __name__ == '__main__':
