@@ -193,11 +193,20 @@ class GlobalDryAirMassFixer(nnx.Module):
   at t0 and t1: M_d(t1) such that M_d_adj(t1) = M_d(t0).
   The adjustment factor gamma = M_d(t0) / M_d(t1) is used to adjust
   surface pressure: p_s_adj(t1) = gamma * p_s(t1).
+
+  `moisture_species` are the prognostics whose mass is excluded from dry air
+  mass at t1. They should match those used to compute M_d(t0), e.g. by
+  `diagnostics.ExtractColumnDryAirMass`.
   """
 
   ylm_map: spherical_harmonics.FixedYlmMapping
   levels: coordinates.SigmaLevels | coordinates.HybridLevels
   sim_units: units.SimUnits
+  moisture_species: tuple[str, ...] = (
+      'specific_humidity',
+      'specific_cloud_ice_water_content',
+      'specific_cloud_liquid_water_content',
+  )
   extract_column_dry_air_mass: diagnostics.ExtractColumnDryAirMass = nnx.data(
       init=False
   )
@@ -207,6 +216,7 @@ class GlobalDryAirMassFixer(nnx.Module):
         self.ylm_map,
         self.levels,
         self.sim_units,
+        moisture_species=self.moisture_species,
     )
 
   @property
