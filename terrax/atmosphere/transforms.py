@@ -18,14 +18,13 @@ Currently this includes both feature-generating transforms and state transforms.
 """
 
 from __future__ import annotations
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 import warnings
 
 import coordax as cx
 from flax import nnx
 import jax.numpy as jnp
 from terrax.core import coordinates
-from terrax.core import diagnostics
 from terrax.core import spherical_harmonics
 from terrax.core import transforms
 from terrax.core import typing
@@ -279,6 +278,22 @@ class PrognosticsWithVelocityAndGrads(transforms.PytreeTransformABC):
     return self._extract_features(inputs)
 
 
+class DiagnosticValuesSource(Protocol):
+  """What `ConstrainWaterBudget` needs from its source of diagnostic values.
+
+  Every `terrax.core.diagnostics.DiagnosticModule` satisfies this protocol.
+
+  A source that is not an `nnx.Module` is a static attribute of the transform
+  that holds it: its values are constants of a jit-compiled function rather than
+  state, so it must not be mutated between calls. It is also not found by
+  utilities that look up `DiagnosticModule` instances in a model.
+  """
+
+  def diagnostic_values(self) -> typing.Pytree:
+    """Returns diagnostic values."""
+    ...
+
+
 @nnx.dataclass
 class ConstrainWaterBudget(transforms.TransformABC):
   """Constrains precipitation or evaporation based on precipitation+evaporation.
@@ -291,14 +306,16 @@ class ConstrainWaterBudget(transforms.TransformABC):
   be positive.
 
   Attributes:
-    p_plus_e_diagnostic: Diagnostics that computes precipitation + evaporation.
+    p_plus_e_diagnostic: Source of precipitation + evaporation, read by calling
+      its `diagnostic_values` method. Typically a `DiagnosticModule`, but any
+      object that implements `DiagnosticValuesSource` can be used.
     var_to_constrain: Key in inputs to constrain, precipitation or evaporation.
     precipitation_key: Key for precipitation.
     evaporation_key: Key for evaporation.
     p_plus_e_key: Key for precipitation + evaporation in p_plus_e_diagnostic.
   """
 
-  p_plus_e_diagnostic: diagnostics.DiagnosticModule
+  p_plus_e_diagnostic: DiagnosticValuesSource
   var_to_constrain: str
   precipitation_key: str
   evaporation_key: str
