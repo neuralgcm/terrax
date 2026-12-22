@@ -479,6 +479,10 @@ class EMAParamsTree(nnx.Module):
     self.pytree_ema.set_value(pytree_ema)
     return pytree_ema
 
+  def value(self) -> typing.Pytree:
+    """Returns the current average, without updating it."""
+    return self.pytree_ema.get_value()
+
 
 class ExperimentState(NamedTuple):
   """Pytree compatible experiment state for use with JIT-compiled functions.
@@ -988,6 +992,9 @@ class RolloutTrainer:
       ema_params = ema_module(inputs)
       return ema_params, nnx.state(ema_module, nnx.Param)
 
+    def ema_value(ema_state):
+      return nnx.merge(ema_graphdef, ema_state).value()
+
     def init_ema(rng, inputs):
       del rng  # unused.
       module = EMAParamsTree(inputs, 1)  # num_steps doesn't affect init.
@@ -995,6 +1002,7 @@ class RolloutTrainer:
 
     self._ema_init = jax.jit(init_ema)
     self._ema_update = jax.jit(update_ema)
+    self._ema_value = jax.jit(ema_value)
     self._eval_components_cache = {}
     # Apply calibrators that configure non-checkpointed metadata (e.g. variable
     # tags) upfront so all trainer methods see the configured model.
@@ -2536,7 +2544,7 @@ class RolloutTrainer:
       experiment_state = self._make_initial_experiment_state(params, non_params)
 
     opt_state, params, ema_state, non_params = experiment_state
-    ema_params, _ = self._ema_update(params, ema_state)
+    ema_params = self._ema_value(ema_state)
     # Training checkpoints store all `nnx.Param`s in `params`/`ema_params` and
     # other persistent variables in `non_params` (matching
     # `core.checkpointing.split_model_state_for_saving`), so checkpoints can be
@@ -2692,7 +2700,7 @@ class RolloutTrainer:
     """
     with timing.Timer() as eval_timer:
       _, params, ema_state, non_params = experiment_state
-      ema_params, _ = self._ema_update(params, ema_state)
+      ema_params = self._ema_value(ema_state)
 
       results = {}
 
