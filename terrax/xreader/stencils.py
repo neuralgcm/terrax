@@ -134,9 +134,9 @@ def _to_timedelta64(value: str | np.timedelta64) -> np.timedelta64:
   match = re.match(r'([+-]?\d+) ?([a-zA-Z]+)', value)
   if not match:
     raise ValueError(f'invalid time delta string: {value}')
-  value = int(match.group(1))  # pyrefly: ignore[bad-assignment]
+  delta_value = int(match.group(1))
   unit = _normalize_time_unit(match.group(2))
-  return np.timedelta64(value, unit)
+  return np.timedelta64(delta_value, unit)
 
 
 class TimeStencil(Stencil[np.timedelta64]):
