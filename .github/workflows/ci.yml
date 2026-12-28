@@ -13,18 +13,24 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+permissions: {}
+
 jobs:
   build:
     name: "python ${{ matrix.python-version }}"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.14"]
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        persist-credentials: false
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
       with:
         python-version: ${{ matrix.python-version }}
         cache: 'pip'
@@ -47,12 +53,170 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     timeout-minutes: 30
 
     steps:
-    # Publish the package (if local `__version__` > pip version)
-    - uses: etils-actions/pypi-auto-publish@v1
-      with:
-        pypi-token: ${{ secrets.PYPI_API_TOKEN }}
-        gh-token: ${{ secrets.GITHUB_TOKEN }}
-        parse-changelog: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Build distributions, check PyPI version, and prepare upload venv
+        id: check_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          venv_dir="${RUNNER_TEMP}/eg-venv"
+          dist_dir="${RUNNER_TEMP}/dist"
+          rm -rf "${venv_dir}" "${dist_dir}"
+          mkdir -p "${dist_dir}"
+
+          python3 -m venv "${venv_dir}"
+          "${venv_dir}/bin/python" -m pip install --disable-pip-version-check --upgrade pip build packaging twine
+          "${venv_dir}/bin/python" -m build --outdir "${dist_dir}"
+
+          "${venv_dir}/bin/python" - "${dist_dir}" "${GITHUB_OUTPUT}" <<'PY'
+          import email
+          import glob
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          import zipfile
+          from packaging.version import Version
+
+          dist_dir, github_output = sys.argv[1], sys.argv[2]
+          wheels = sorted(glob.glob(os.path.join(dist_dir, "*.whl")))
+          if len(wheels) != 1:
+            raise SystemExit(f"Expected 1 wheel in {dist_dir}, found {len(wheels)}")
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+            meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+            if len(meta_names) != 1:
+              raise SystemExit(f"Expected 1 METADATA entry in {wheels[0]}")
+            msg = email.message_from_bytes(zf.read(meta_names[0]))
+
+          pkg_name = msg["Name"].strip()
+          local_ver = msg["Version"].strip()
+          if pkg_name != "terrax":
+            raise SystemExit(f"Unexpected package name: {pkg_name!r}")
+
+          url = f"https://pypi.org/pypi/{pkg_name}/json"
+          try:
+            with urllib.request.urlopen(url, timeout=30) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+            pypi_ver = data["info"]["version"]
+            should_publish = Version(local_ver) > Version(pypi_ver)
+            print(f"Local version {local_ver} vs PyPI version {pypi_ver} -> should_publish={should_publish}")
+          except urllib.error.HTTPError as e:
+            if e.code == 404:
+              should_publish = True
+              print(f"Package {pkg_name} not found on PyPI (404) -> should_publish=True")
+            else:
+              raise
+
+          with open(github_output, "a", encoding="utf-8") as fh:
+            fh.write(f"pkg_name={pkg_name}\n")
+            fh.write(f"pkg_ver={local_ver}\n")
+            fh.write(f"should_publish={'true' if should_publish else 'false'}\n")
+          PY
+
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        if: steps.check_version.outputs.should_publish == 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: Set up Cloud SDK
+        if: steps.check_version.outputs.should_publish == 'true'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Stage distributions to OSS Exit Gate and upload manifest
+        if: steps.check_version.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          PKG_NAME: ${{ steps.check_version.outputs.pkg_name }}
+          PKG_VER: ${{ steps.check_version.outputs.pkg_ver }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          AR_PROJECT="oss-exit-gate-prod"
+          AR_LOCATION="us"
+          AR_REPO="terrax--pypi"
+          AR_REPO_URL="https://${AR_LOCATION}-python.pkg.dev/${AR_PROJECT}/${AR_REPO}/"
+          MANIFEST_BUCKET="gs://oss-exit-gate-prod-projects-bucket/terrax/pypi/manifests"
+
+          manifest="$(mktemp "${RUNNER_TEMP}/manifest-${PKG_NAME}-${PKG_VER}.XXXXXX.json")"
+          trap 'rm -f "${manifest}"' EXIT
+
+          # Version-scoped cleanup without swallowing API or auth errors.
+          existing_pkg="$(gcloud artifacts packages list \
+            --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+            --format=json | jq -r --arg pkg "${PKG_NAME}" \
+              '.[] | select(
+                .name == $pkg
+                or (.name | endswith("/packages/" + $pkg))
+                or (.name | endswith("/packages/" + ($pkg | @uri)))
+              ) | .name')"
+          if [[ -n "${existing_pkg}" ]]; then
+            existing_ver="$(gcloud artifacts versions list \
+              --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+              --package="${PKG_NAME}" --format=json | jq -r --arg ver "${PKG_VER}" \
+                '.[] | select(
+                  .name == $ver
+                  or (.name | endswith("/versions/" + $ver))
+                  or (.name | endswith("/versions/" + ($ver | @uri)))
+                ) | .name')"
+            if [[ -n "${existing_ver}" ]]; then
+              echo "Deleting prior staged version ${PKG_NAME}@${PKG_VER}..."
+              gcloud artifacts versions delete "${PKG_VER}" \
+                --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+                --package="${PKG_NAME}" --quiet
+            fi
+          fi
+
+          access_token="$(gcloud auth print-access-token)"
+          if [[ -z "${access_token}" ]]; then
+            echo "::error::Failed to obtain OAuth access token from gcloud."
+            exit 1
+          fi
+          echo "::add-mask::${access_token}"
+
+          TWINE_USERNAME="oauth2accesstoken" \
+          TWINE_PASSWORD="${access_token}" \
+          TWINE_NON_INTERACTIVE=1 \
+            "${RUNNER_TEMP}/eg-venv/bin/twine" upload \
+              --repository-url "${AR_REPO_URL}" \
+              "${RUNNER_TEMP}/dist"/*
+
+          jq -n --arg name "${PKG_NAME}" --arg ver "${PKG_VER}" '{
+            publish_all: false,
+            publishing_groups: [{packages: [{name: $name, version: $ver}]}]
+          }' > "${manifest}"
+
+          manifest_uri="${MANIFEST_BUCKET}/manifest-${PKG_NAME}-${PKG_VER}-${RUN_ID}-${RUN_ATTEMPT}.json"
+          gcloud storage cp --if-generation-match=0 "${manifest}" "${manifest_uri}"
+          echo "Uploaded OSS Exit Gate manifest: ${manifest_uri}"
+
+      - name: Create GitHub release tag if new version
+        if: steps.check_version.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEW_TAG: v${{ steps.check_version.outputs.pkg_ver }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${NEW_TAG}" >/dev/null 2>&1; then
+            gh release create "${NEW_TAG}" --target "${TARGET_SHA}" --title "${NEW_TAG}" --generate-notes
+          fi
