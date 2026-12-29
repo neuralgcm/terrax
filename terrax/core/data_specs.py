@@ -172,7 +172,7 @@ class CoordSpec:
         present_ticks = ax.fields.get(dim)
         if required_ticks is not None:
           if present_ticks is None or not np.all(
-              np.isin(required_ticks.data, present_ticks.data)  # pyrefly: ignore[bad-argument-type]
+              np.isin(required_ticks.data, present_ticks.data)  # pyrefly: ignore[bad-argument-type, no-matching-overload]
           ):
             raise ValueError(
                 f'Coordinate axis {ax} for dimension {dim} does'
